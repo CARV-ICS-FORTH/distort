@@ -107,6 +107,10 @@ var checkKernelExtent = verifyKernelExtent
 // Wait for asynchronous SPDK metadata examination before interpreting absence.
 // Every selected lvol must report its own UUID and the UUID of its parent.
 func (s *SPDKLvolManager) InspectVolume(ctx context.Context, _, base, name string, _ int64) (VolumeIdentity, error) {
+	return inspectSPDKVolume(ctx, base, name, false)
+}
+
+func inspectSPDKVolume(ctx context.Context, base, name string, initializing bool) (VolumeIdentity, error) {
 	if err := CallSPDKRPCContext(ctx, "bdev_wait_for_examine", nil); err != nil {
 		return VolumeIdentity{}, err
 	}
@@ -118,7 +122,11 @@ func (s *SPDKLvolManager) InspectVolume(ctx context.Context, _, base, name strin
 	if err != nil {
 		return VolumeIdentity{}, err
 	}
-	return inspectLvol(stores, bdevs, base, name)
+	id, err := inspectLvol(stores, bdevs, base, name)
+	if err == nil && initializing {
+		err = checkNewLvol(bdevs, id)
+	}
+	return id, err
 }
 
 func inspectLvol(stores []spdkLvstore, bdevs []spdkBdev, base, name string) (VolumeIdentity, error) {

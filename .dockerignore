@@ -9,3 +9,6 @@
 # Re-include Go module files
 !go.mod
 !go.sum
+
+# Private initialization RPC linked into the SPDK target.
+!internal/agent/plugins/spdk/initialize.c

@@ -94,6 +94,10 @@ type VolumeManager interface {
 	// Returns the stable identity of the resulting block device/volume and error.
 	CreateVolume(ctx context.Context, devicePath string, deviceName string, volumeName string, sizeBytes int64) (VolumeIdentity, error)
 
+	// InitializeVolume zeroes and verifies every logical byte of a new,
+	// exclusively held allocation. Only called for durable, unpublished intent.
+	InitializeVolume(ctx context.Context, devicePath string, id VolumeIdentity) error
+
 	// DeleteVolume deletes the exact carved volume returned by CreateVolume.
 	DeleteVolume(ctx context.Context, devicePath string, deviceName string, volumeName string, identity VolumeIdentity) error
 }

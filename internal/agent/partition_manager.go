@@ -229,7 +229,8 @@ func (p *PartitionManager) verifyProvisioningAuthorization(ctx context.Context, 
 		return nil, fmt.Errorf("allocation identity changed during reconciliation")
 	}
 	partition = &current
-	recoveringExistingAllocation := recordedAllocation(partition)
+	recoveringExistingAllocation := recordedAllocation(partition) &&
+		(partition.Status.AllocationPhase == "" || partition.Status.AllocationPhase == allocationPublishing)
 	if (!recoveringExistingAllocation || partition.Status.PlacementFingerprint != "") && !placementauth.IsAuthorized(partition) {
 		return nil, fmt.Errorf("NVMePartition %s placement was not authorized by the management controller", partition.Name)
 	}
@@ -583,6 +584,7 @@ func (p *PartitionManager) ensurePartitionIdentityAndFinalizer(
 			status.VolumeID = volumeID
 			if freshRequest(partition) {
 				status.AllocationPhase = allocationPlanned
+				status.InitializationRequired = true
 			}
 		}); err != nil {
 			return err
@@ -688,6 +690,9 @@ func (p *PartitionManager) provisionPartition(
 	}
 	op := allocation{manager: p, part: partition, device: device, controller: observed, volume: resolved.volumeManager, size: requestedAllocation}
 	if err := op.resolve(ctx); err != nil {
+		if errors.Is(err, errInitialization) {
+			return p.retryableProvisioningFailure(ctx, partition, "InitializationFailed", err)
+		}
 		if errors.Is(err, errControllerChanged) {
 			return p.terminalProvisioningFailure(ctx, partition, postflightFailure, err)
 		}
@@ -776,6 +781,13 @@ func (p *PartitionManager) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 	externalID, volumeID := identitiesForPartition(&partition)
 	if deleting {
+		if partition.Status.AllocationPhase == allocationInitializing {
+			lock, err := p.lockInitialization(serial)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			defer func() { _ = lock.Close() }()
+		}
 		return ctrl.Result{}, p.reconcilePartitionDeletion(ctx, req.NamespacedName, &partition, resolved, externalID)
 	}
 	if err := storageoptions.Validate(resolved.targetBackendName, partition.Spec.TargetOptions); err != nil {

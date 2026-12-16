@@ -187,7 +187,7 @@ func (w *statusFaultWriter) Patch(ctx context.Context, obj client.Object, patch 
 }
 
 func TestF27RestartAtStatusBoundaries(t *testing.T) {
-	for _, step := range []string{"authorization", allocationPlanned, "backend", allocationPreparing, allocationCreating, allocationVerified, allocationPublishing, "exported"} {
+	for _, step := range []string{"authorization", allocationPlanned, "backend", allocationPreparing, allocationCreating, allocationVerified, allocationInitializing, allocationInitialized, allocationPublishing, "exported"} {
 		for _, after := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s-after-%v", step, after), func(t *testing.T) {
 				p, part, b, m := guardFixture(t)
@@ -209,6 +209,15 @@ func TestF27RestartAtStatusBoundaries(t *testing.T) {
 						t.Fatalf("uncertain operation was replayed: %v %+v", err, got.Status)
 					}
 					return
+				}
+				want := int32(1)
+				if step == allocationInitialized && !after {
+					// Completion did not reach the API. Only a never-published
+					// allocation may restart a full pass.
+					want++
+				}
+				if got.Status.InitializationDurationMillis < 1 || m.initializeCalls.Load() != want {
+					t.Fatalf("initialization count %d want %d: %+v", m.initializeCalls.Load(), want, got.Status)
 				}
 				if err != nil || got.Status.State != storagev1alpha1.NVMePartitionStateExported || m.createCalls.Load() != 1 || backendVolumeIdentity(got.Status) != m.observed {
 					t.Fatalf("could not resume verified operation: %v %+v", err, got.Status)

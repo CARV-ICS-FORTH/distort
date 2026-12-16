@@ -93,6 +93,9 @@ func (b *transientSetupBackend) ReconcileHostAccess(context.Context, string, str
 }
 
 type countingVolumeManager struct {
+	initializeErr       error
+	initializeCalls     atomic.Int32
+	onInitialize        func()
 	setupErr, createErr error
 	inspectErr          error
 	observed            plugins.VolumeIdentity

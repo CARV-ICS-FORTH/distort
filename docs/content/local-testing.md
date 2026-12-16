@@ -308,6 +308,79 @@ and that the pinned SPDK RPCs report the store UUID and lvol ownership.
 Capture the commands, API conditions, backend calls and data hashes for
 each case. The automated runtime interruption does not remove any media.
 
+## P0-03 reuse isolation checks
+
+Run the native host checks on amd64 Linux, including the complete CSI suite.
+
+```bash
+make test
+make test-race
+go test -count=1 -race -run 'F26|F27' ./internal/agent/...
+go test -count=1 ./internal/controller -run TestControllers -ginkgo.label-filter=F26
+```
+
+The standalone callback tests use an in-memory bdev and the pinned SPDK
+v26.01 headers. Set `SPDK_SOURCE` to a configured checkout with
+`include/spdk/config.h`. The test uses no devices or SPDK libraries.
+
+```bash
+f26_dir=$(mktemp -d)
+cc -I"$SPDK_SOURCE/include" -fsanitize=address,undefined \
+  test/spdk/initialize_test.c -o "$f26_dir/initialize_test"
+"$f26_dir/initialize_test"
+```
+
+### Disposable Linux lab
+
+Use only the guarded three-node Vagrant/K3s lab. The reset destroys lab
+storage. Start with clean 1 GiB namespace fixtures. Build the image from
+this revision with the updated SPDK target and install the matching CRDs.
+Leave `TEST_ENV_SKIP_IMAGE_BUILD` unset. Confirm that the kernel and SPDK
+agents use the new image. On SPDK, check that `rpc_get_methods` lists
+`distort_lvol_initialize` after target startup.
+
+```bash
+make test-env-reset
+make test-env-deploy
+make test-env-smoke
+DISTORT_F26=1 make test-e2e E2E_ARGS='-test.timeout=60m -ginkgo.label-filter=F26'
+```
+
+F26 extends F3 with immediate PVC binding. Confirm both backend specs run
+without skips. Each uses a 432 MiB source A, an adjacent 400 MiB volume B
+and a 432 or 352 MiB replacement C. A receives a marker file and 300 MiB
+of random data. B remains mounted while A is deleted and C is provisioned.
+Before any consumer can format C, the test checks its full logical range
+for zeros. It compares GPT offsets and lengths on Linux. For thick SPDK
+lvols it verifies the store identity and calculates a lower bound on reuse
+from A + B + C minus the store capacity. This establishes overlap without
+assuming contiguous SPDK cluster numbers. The test checks ext4 and XFS,
+same and changed filesystem types, absence of the old files, and B and C
+checksums after detach and remount. Save the F26 output and agent logs.
+
+### Interruption and recovery evidence
+
+Repeat on separate, clean lab fixtures for each backend. Capture partition
+status changes, target state, host access, storage identities and timestamps.
+
+1. Slow the virtual disk and interrupt the provider agent during
+   `Initializing`. Confirm that no target or authorized attachment appears.
+   Restart with the same media and controller binding. Check that the same
+   allocation is fully verified before publication. If the controller guard
+   cannot establish ownership, verify that the volume stays inaccessible
+   and investigate the binding. Never bypass the guard.
+2. Repeat with I/O failure, cancellation, a delayed status response and a PVC
+   deletion during the pass. Check that deletion retains the reservation
+   until the writer has stopped and cleanup is complete. Confirm no adjacent
+   partition or second namespace changes. Measure the pass duration and
+   ensure that CSI retries do not start concurrent passes.
+3. After writing and syncing C, record its filesystem UUID and checksums.
+   Detach the consumer, restart the provider, then remount. Verify the same
+   identifiers, duration, B and C checksums, and no new initialization.
+   Run the [F27 export recovery checks](#p0-02-allocation-recovery-checks)
+   on a clean lab as well. A successful remount alone does not establish
+   that the original bytes were cleared before formatting.
+
 ## Manual end-to-end test
 
 This exercise claims a discovered device, dynamically provisions a volume, writes data, recreates the consumer Pod, and verifies persistence. It uses the kernel target backend; replace `kernel` with `spdk` only after resetting the lab because a physical controller cannot safely switch backends while allocations exist.

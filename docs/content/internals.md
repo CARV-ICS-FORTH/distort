@@ -757,7 +757,9 @@ API response and uses resource-version preconditions on status writes.
 | `Planned` | Fresh request, UID-derived external ID and CSI handle | Verify active ownership and inspect the shared disk or store. Prepare it only if absent and safe. |
 | `Preparing` | Shared storage setup may have started | Inspect for a completed GPT or store. Never repeat a wipe, disk label or store creation on an uncertain result. |
 | `Creating` | Child was absent. Its parent, name and kernel extent or SPDK store identity were recorded before creation. | Inspect for the exact result. Missing or conflicting evidence blocks another create. |
-| `Verified` | Complete allocation identity and actual rounded capacity | Verify the same allocation again before publication. |
+| `Verified` | Complete allocation identity and actual rounded capacity | Check fresh initialization intent, live ownership and the same allocation before writing. |
+| `Initializing` | The new allocation has never been published. A pass may be incomplete. | Revalidate and repeat the entire pass if needed. No export or host grant is allowed. |
+| `Initialized` | Every addressable byte read back as zero. The successful duration is durable. | Revalidate identity and advance to publication without clearing again. |
 | `Publishing` | The allocation may have been exposed, even if the last export response was lost | Restore only a verified export. Never initialize or allocate replacement storage. |
 
 Before reusing free space the agent verifies the other recorded allocations
@@ -773,8 +775,35 @@ store name and UUID, child alias, lvol UUID, owning store and capacity.
 The agent also performs read-only verification before granting host access
 to a healthy export. Missing storage or incomplete inspection keeps the
 allocation reserved. An interrupted create with unknown outcome retains its
-cleanup finalizer for review. These safeguards do not clear reused extents.
-The separate P0-03 isolation work remains outstanding.
+cleanup finalizer for review.
+
+#### First exposure and reuse
+
+Fresh intent carries `initializationRequired` from `Planned` onward. A
+controller serial lock and a host file lock under the shared `/dev` serialize
+initialization and cleanup. The agent rechecks the live authorization during
+long operations and checks identity before and after the pass. It records
+`initializationDurationMillis` with `Initialized` before advancing to
+`Publishing`. An interrupted write or a failed read-back leaves the allocation
+reserved and inaccessible. A lost completion response triggers another pass
+only if the API still reports `Initializing` and the allocation is unchanged.
+
+* Linux opens the partition exclusively, matches its device number and size
+  to sysfs and GPT, checks adjacent extents and uses direct I/O. It writes
+  zeros across the partition, syncs and reads back the entire range.
+* SPDK uses the `distort_lvol_initialize` RPC linked into the repository's
+  `nvmf_tgt`. The agent requires an independent, thick, unclaimed lvol in
+  the recorded store. The target checks the alias, UUID, module and geometry,
+  claims the descriptor for writing and issues ordinary writes followed by
+  a full read-back. It flushes when the bdev reports a write cache. A
+  disconnect or device event stops further submissions. The lab can also
+  request a read-only zero check on a bound volume before its first mount.
+
+Both paths use bounded 1 MiB buffers. Provisioning includes a full write
+and read of the rounded capacity. A large volume can delay other reconciles
+while the controller is busy. The guarantee concerns bytes readable through
+the new volume. Retired media, remapped sectors, backups and independent
+copies require separate disposal procedures.
 
 ### 6.5 Plugin interfaces
 
@@ -793,6 +822,7 @@ A `VolumeManager` controls how capacity is carved:
 - inspect storage and verify an existing allocation without writing to it
 - initialize a new storage layout when authorized
 - create a volume
+- clear and verify a new unpublished allocation
 - delete the verified allocation
 
 Current implementations include:
@@ -909,7 +939,7 @@ The following is the current end-to-end sequence for dynamic provisioning.
 5. manager partition reconciler assigns claimed NVMeDevice and node
 6. node's PartitionManager observes assignment
 7. agent prepares physical controller
-8. agent records intent, verifies the allocation and marks possible exposure
+8. agent records intent, verifies and initializes the new allocation, then marks possible exposure
 9. agent creates NVMe-oF export
 10. agent writes NQN and portal into NVMePartition status
 11. CSI CreateVolume returns volume metadata

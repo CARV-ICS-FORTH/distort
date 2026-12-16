@@ -208,14 +208,29 @@ var _ = Describe("NVMePartition placement", func() {
 		return reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: namespace}})
 	}
 
-	It("preserves allocation phases and rejects changed storage identities", Label("F27"), func() {
+	It("preserves allocation phases and rejects changed storage identities", Label("F27", "F26"), func() {
 		const kernelBackend = "kernel"
 		for _, backend := range []string{kernelBackend, "spdk"} {
 			key := client.ObjectKey{Namespace: namespace, Name: "f27-" + backend}
 			createPartition(key.Name, "64Mi", backend)
 			var part storagev1alpha1.NVMePartition
 			Expect(k8sClient.Get(ctx, key, &part)).To(Succeed())
-			for _, phase := range []string{"Planned", "Preparing", "Creating", "Verified", "Publishing"} {
+			part.Status.InitializationRequired = true
+			for _, phase := range []string{"Planned", "Preparing", "Creating", "Verified", "Initializing", "Initialized", "Publishing"} {
+				if phase == "Initializing" {
+					skip := part.DeepCopy()
+					skip.Status.AllocationPhase = "Publishing"
+					Expect(apierrors.IsInvalid(k8sClient.Status().Update(ctx, skip))).To(BeTrue())
+				}
+				if phase == "Initialized" {
+					early := part.DeepCopy()
+					early.Status.NQN = "premature"
+					Expect(apierrors.IsInvalid(k8sClient.Status().Update(ctx, early))).To(BeTrue())
+					early = part.DeepCopy()
+					early.Status.AllocationPhase = phase
+					Expect(apierrors.IsInvalid(k8sClient.Status().Update(ctx, early))).To(BeTrue())
+					part.Status.InitializationDurationMillis = 123
+				}
 				part.Status.AllocationPhase = phase
 				if phase == "Creating" {
 					if backend == kernelBackend {
@@ -242,6 +257,9 @@ var _ = Describe("NVMePartition placement", func() {
 				part = current
 			}
 			reset := part.DeepCopy()
+			reset.Status.InitializationRequired = false
+			Expect(apierrors.IsInvalid(k8sClient.Status().Update(ctx, reset))).To(BeTrue())
+			reset = part.DeepCopy()
 			reset.Status.AllocationPhase = "Planned"
 			Expect(apierrors.IsInvalid(k8sClient.Status().Update(ctx, reset))).To(BeTrue())
 			resized := part.DeepCopy()

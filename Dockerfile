@@ -26,6 +26,11 @@ RUN git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 clone -b v26.01 https
 WORKDIR /src/spdk
 RUN git -c submodule.fetchJobs=1 -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 submodule update --init
 
+# Add the private lvol zeroing and verification RPC to nvmf_tgt only.
+COPY internal/agent/plugins/spdk/initialize.c app/nvmf_tgt/distort_initialize.c
+RUN grep -qx 'C_SRCS := nvmf_main.c' app/nvmf_tgt/Makefile && \
+    sed -i 's/^C_SRCS := nvmf_main.c$/C_SRCS := nvmf_main.c distort_initialize.c/' app/nvmf_tgt/Makefile
+
 # Build DPDK and SPDK with RDMA enabled
     RUN ./configure --with-rdma --disable-tests --disable-unit-tests || (cat /src/spdk/.spdk-isal.log && exit 1)
     RUN make -j${SPDK_BUILD_JOBS}

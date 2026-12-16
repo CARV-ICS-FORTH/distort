@@ -216,8 +216,10 @@ kubectl get nvmedeviceclaims
 Install the updated `NVMePartition` CRD before starting the new agent.
 The CRD is included in both `config/crd/bases` and the chart's `crds`
 directory. Verify that the installed status schema includes
-`allocationPhase`, `kernelDiskUUID`, `kernelPartitionUUID`, `kernelStartBytes`
-and `kernelEndBytes`. Keep old agents stopped during migration. An old agent
+`allocationPhase`, `kernelDiskUUID`, `kernelPartitionUUID`, `kernelStartBytes`,
+`kernelEndBytes`, `initializationRequired` and `initializationDurationMillis`.
+Finish outstanding provisioning jobs before upgrading. Keep old agents
+stopped during migration. An old agent
 does not enforce the allocation phases. A rollback to old agent binaries
 can reintroduce replacement allocation during recovery.
 
@@ -236,11 +238,26 @@ there is no conclusive result, preserve the reservation and finalizer.
 Do not reset the phase, remove identifiers, create replacement storage
 or force-remove the finalizer. See the [recovery decision table](/internals/#64-allocation-and-recovery).
 
+### Isolation on reuse
+
+Deploy the matching agent and target image. A stock SPDK target lacks the
+initialization RPC and will block new lvol exports. A volume created with
+earlier agents and already published keeps its contents. An older unfinished
+allocation without fresh initialization intent requires operator review.
+Never add that intent by hand.
+
+For a new volume, allow time to write and read its entire rounded capacity.
+`RetryableInitializationFailed` indicates an incomplete pass. Check agent
+logs, the installed CRD, device health, target version and ownership.
+Preserve the reservation while correcting the failure. Once the API records
+completion, recovery and remounts preserve the volume. Deleting a PVC alone
+does not sanitize a device for disposal.
+
 ## Dynamic Storage Provisioning
 
 Once hardware claims are active, developers can request volume allocations using standard Kubernetes StorageClasses and PVCs.
 
-DISTORT rounds each requested volume upward to a 1 MiB allocation unit shared by
+DISTORT rounds each requested volume upward to a 4 MiB allocation unit shared by
 the kernel and SPDK backends. Device capacity already excludes a conservative
 metadata reserve, so capacity accepted before a backend transition remains
 allocatable afterward. A CSI request with `limitBytes` is rejected if this

@@ -107,11 +107,14 @@ type NVMePartitionSpec struct {
 }
 
 // NVMePartitionStatus defines the observed state of NVMePartition.
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.allocationPhase) || (has(self.allocationPhase) && (self.allocationPhase == oldSelf.allocationPhase || (oldSelf.allocationPhase == 'Planned' && self.allocationPhase in ['Preparing','Creating']) || (oldSelf.allocationPhase == 'Preparing' && self.allocationPhase == 'Creating') || (oldSelf.allocationPhase == 'Creating' && self.allocationPhase == 'Verified') || (oldSelf.allocationPhase == 'Verified' && self.allocationPhase == 'Publishing')))",message="allocation phase cannot be reset or skip verification"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.allocationPhase) || (has(self.allocationPhase) && (self.allocationPhase == oldSelf.allocationPhase || (oldSelf.allocationPhase == 'Planned' && self.allocationPhase in ['Preparing','Creating']) || (oldSelf.allocationPhase == 'Preparing' && self.allocationPhase == 'Creating') || (oldSelf.allocationPhase == 'Creating' && self.allocationPhase == 'Verified') || (oldSelf.allocationPhase == 'Verified' && self.allocationPhase == 'Initializing') || (oldSelf.allocationPhase == 'Initializing' && self.allocationPhase == 'Initialized') || (oldSelf.allocationPhase == 'Initialized' && self.allocationPhase == 'Publishing')))",message="allocation phase cannot be reset or skip verification"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.externalID) || has(self.externalID)) && (!has(oldSelf.volumeID) || has(self.volumeID))",message="preserve allocation ownership"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.kernelDiskUUID) || has(self.kernelDiskUUID)) && (!has(oldSelf.kernelPartitionUUID) || has(self.kernelPartitionUUID)) && (!has(oldSelf.kernelStartBytes) || has(self.kernelStartBytes)) && (!has(oldSelf.kernelEndBytes) || has(self.kernelEndBytes))",message="preserve kernel allocation identity"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.spdkBaseBdev) || has(self.spdkBaseBdev)) && (!has(oldSelf.spdkLvstoreName) || has(self.spdkLvstoreName)) && (!has(oldSelf.spdkLvstoreUUID) || has(self.spdkLvstoreUUID)) && (!has(oldSelf.spdkLvolName) || has(self.spdkLvolName)) && (!has(oldSelf.spdkLvolUUID) || has(self.spdkLvolUUID))",message="preserve SPDK allocation identity"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.allocationPhase) || !(oldSelf.allocationPhase in ['Verified','Publishing']) || !has(oldSelf.allocatedCapacity) || (has(self.allocatedCapacity) && self.allocatedCapacity == oldSelf.allocatedCapacity)",message="verified allocation capacity is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.allocationPhase) || !(oldSelf.allocationPhase in ['Verified','Initializing','Initialized','Publishing']) || !has(oldSelf.allocatedCapacity) || (has(self.allocatedCapacity) && self.allocatedCapacity == oldSelf.allocatedCapacity)",message="verified allocation capacity is immutable"
+// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.initializationRequired) && !has(self.initializationRequired)) || (has(self.initializationRequired) && self.initializationRequired && (has(oldSelf.initializationRequired) || (!has(oldSelf.allocationPhase) && self.allocationPhase == 'Planned' && !has(oldSelf.externalID) && !has(oldSelf.backendVolumeID) && !has(oldSelf.nqn))))",message="only fresh requests can require initialization"
+// +kubebuilder:validation:XValidation:rule="!has(self.initializationRequired) || (has(self.allocationPhase) && ((self.allocationPhase in ['Initialized','Publishing']) == has(self.initializationDurationMillis)) && (self.allocationPhase == 'Publishing' || (!has(self.nqn) && !has(self.portalIP) && !has(self.portalPort) && self.state != 'Exported')))",message="persist initialization before publication"
+// +kubebuilder:validation:XValidation:rule="!has(self.allocationPhase) || !(self.allocationPhase in ['Initializing','Initialized']) || has(self.initializationRequired)",message="legacy allocations cannot be initialized"
 type NVMePartitionStatus struct {
 	// PlacementFingerprint binds the manager-authorized node, device, and claim
 	// selection to this exact NVMePartition UID.
@@ -136,9 +139,19 @@ type NVMePartitionStatus struct {
 
 	// AllocationPhase records the durable boundary before each storage mutation.
 	// An absent phase on a prior allocation requires legacy identity verification.
-	// +kubebuilder:validation:Enum=Planned;Preparing;Creating;Verified;Publishing
+	// +kubebuilder:validation:Enum=Planned;Preparing;Creating;Verified;Initializing;Initialized;Publishing
 	// +optional
 	AllocationPhase string `json:"allocationPhase,omitempty"`
+
+	// InitializationRequired is set with the first intent and never added to legacy volumes.
+	// +optional
+	InitializationRequired bool `json:"initializationRequired,omitempty"`
+
+	// InitializationDurationMillis records the successful write and verification pass.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="initialization duration is immutable"
+	// +optional
+	InitializationDurationMillis int64 `json:"initializationDurationMillis,omitempty"`
 
 	// KernelDiskUUID is the GPT disk GUID of the managed namespace.
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="kernel disk GUID is immutable"

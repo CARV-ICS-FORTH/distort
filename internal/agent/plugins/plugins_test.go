@@ -1043,7 +1043,7 @@ case "$1" in
   bdev_lvol_get_lvstores) printf '[{"uuid":"store-uuid","name":"lvs_base-n1","base_bdev":"base-n1"}]\n' ;;
   bdev_get_bdevs)
     if [ -f %q ]; then
-      printf '[{"name":"base-n1","claimed":true},{"name":"lvol-uuid","uuid":"lvol-uuid","aliases":["lvs_base-n1/volume-id"],"block_size":4096,"num_blocks":16384,"driver_specific":{"lvol":{"lvol_store_uuid":"store-uuid"}}}]\n'
+      printf '[{"name":"base-n1","claimed":true},{"name":"lvol-uuid","uuid":"lvol-uuid","claimed":%%s,"aliases":["lvs_base-n1/volume-id"],"block_size":4096,"num_blocks":16384,"driver_specific":{"lvol":{"lvol_store_uuid":"store-uuid"}}}]\n' "${F26_CLAIMED:-false}"
     else
       printf '[{"name":"base-n1","claimed":true}]\n'
     fi ;;
@@ -1073,6 +1073,16 @@ esac`, state, state, deleted, state)
 	if identity != want {
 		t.Fatalf("created identity = %#v, want %#v", identity, want)
 	}
+	for _, claimed := range []string{"true", "null"} {
+		t.Setenv("F26_CLAIMED", claimed)
+		if err := manager.DeleteVolume(t.Context(), "base-n1", "base-n1", "volume-id", identity); err == nil {
+			t.Fatal("allowed deletion before initialization released its claim")
+		}
+		if _, err := os.Stat(deleted); !os.IsNotExist(err) {
+			t.Fatal("issued delete during initialization")
+		}
+	}
+	t.Setenv("F26_CLAIMED", "false")
 	if err := manager.DeleteVolume(context.Background(), "wrong-guessed-controller", "wrong-guessed-controller", "volume-id", identity); err != nil {
 		t.Fatalf("DeleteVolume returned error: %v", err)
 	}

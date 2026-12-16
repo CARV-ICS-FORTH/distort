@@ -215,6 +215,8 @@ spec:
                 - Preparing
                 - Creating
                 - Verified
+                - Initializing
+                - Initialized
                 - Publishing
                 type: string
               backendVolumeID:
@@ -289,6 +291,19 @@ spec:
                 x-kubernetes-validations:
                 - message: ExternalID is immutable
                   rule: self == oldSelf
+              initializationDurationMillis:
+                description: InitializationDurationMillis records the successful write
+                  and verification pass.
+                format: int64
+                minimum: 1
+                type: integer
+                x-kubernetes-validations:
+                - message: initialization duration is immutable
+                  rule: self == oldSelf
+              initializationRequired:
+                description: InitializationRequired is set with the first intent and
+                  never added to legacy volumes.
+                type: boolean
               kernelDiskUUID:
                 description: KernelDiskUUID is the GPT disk GUID of the managed namespace.
                 type: string
@@ -395,7 +410,9 @@ spec:
                 || (oldSelf.allocationPhase == ''Preparing'' && self.allocationPhase
                 == ''Creating'') || (oldSelf.allocationPhase == ''Creating'' && self.allocationPhase
                 == ''Verified'') || (oldSelf.allocationPhase == ''Verified'' && self.allocationPhase
-                == ''Publishing'')))'
+                == ''Initializing'') || (oldSelf.allocationPhase == ''Initializing''
+                && self.allocationPhase == ''Initialized'') || (oldSelf.allocationPhase
+                == ''Initialized'' && self.allocationPhase == ''Publishing'')))'
             - message: preserve allocation ownership
               rule: (!has(oldSelf.externalID) || has(self.externalID)) && (!has(oldSelf.volumeID)
                 || has(self.volumeID))
@@ -411,8 +428,24 @@ spec:
                 && (!has(oldSelf.spdkLvolUUID) || has(self.spdkLvolUUID))
             - message: verified allocation capacity is immutable
               rule: '!has(oldSelf.allocationPhase) || !(oldSelf.allocationPhase in
-                [''Verified'',''Publishing'']) || !has(oldSelf.allocatedCapacity)
-                || (has(self.allocatedCapacity) && self.allocatedCapacity == oldSelf.allocatedCapacity)'
+                [''Verified'',''Initializing'',''Initialized'',''Publishing'']) ||
+                !has(oldSelf.allocatedCapacity) || (has(self.allocatedCapacity) &&
+                self.allocatedCapacity == oldSelf.allocatedCapacity)'
+            - message: only fresh requests can require initialization
+              rule: (!has(oldSelf.initializationRequired) && !has(self.initializationRequired))
+                || (has(self.initializationRequired) && self.initializationRequired
+                && (has(oldSelf.initializationRequired) || (!has(oldSelf.allocationPhase)
+                && self.allocationPhase == 'Planned' && !has(oldSelf.externalID) &&
+                !has(oldSelf.backendVolumeID) && !has(oldSelf.nqn))))
+            - message: persist initialization before publication
+              rule: '!has(self.initializationRequired) || (has(self.allocationPhase)
+                && ((self.allocationPhase in [''Initialized'',''Publishing'']) ==
+                has(self.initializationDurationMillis)) && (self.allocationPhase ==
+                ''Publishing'' || (!has(self.nqn) && !has(self.portalIP) && !has(self.portalPort)
+                && self.state != ''Exported'')))'
+            - message: legacy allocations cannot be initialized
+              rule: '!has(self.allocationPhase) || !(self.allocationPhase in [''Initializing'',''Initialized''])
+                || has(self.initializationRequired)'
         required:
         - spec
         type: object

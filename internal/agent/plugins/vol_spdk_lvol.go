@@ -23,6 +23,11 @@ type spdkLvstore struct {
 
 type spdkLvolDetails struct {
 	LvolStoreUUID string `json:"lvol_store_uuid"`
+	BaseBdev      string `json:"base_bdev"`
+	Thin          *bool  `json:"thin_provision"`
+	Clone         *bool  `json:"clone"`
+	ExternalClone *bool  `json:"esnap_clone"`
+	Snapshot      *bool  `json:"snapshot"`
 }
 
 type spdkBdev struct {
@@ -356,6 +361,11 @@ func (s *SPDKLvolManager) DeleteVolume(ctx context.Context, devicePath string, d
 	}
 	if candidate == nil {
 		return nil
+	}
+	// A disconnected initializer can still be draining its last I/O.
+	// Keep the reservation until SPDK releases the descriptor claim.
+	if identity.BaseBdev != "" && (candidate.Claimed == nil || *candidate.Claimed) {
+		return fmt.Errorf("cannot confirm SPDK lvol %q is unclaimed for deletion", volumeName)
 	}
 	if err := validateLvolOwnership(*candidate, stores, identity); err != nil {
 		return err

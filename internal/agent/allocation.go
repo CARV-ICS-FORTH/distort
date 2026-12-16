@@ -16,18 +16,20 @@ import (
 )
 
 const (
-	allocationPlanned    = "Planned"
-	allocationPreparing  = "Preparing"
-	allocationCreating   = "Creating"
-	allocationVerified   = "Verified"
-	allocationPublishing = "Publishing"
+	allocationPlanned      = "Planned"
+	allocationPreparing    = "Preparing"
+	allocationCreating     = "Creating"
+	allocationVerified     = "Verified"
+	allocationInitializing = "Initializing"
+	allocationInitialized  = "Initialized"
+	allocationPublishing   = "Publishing"
 )
 
 // Only an object with no evidence of any old attempt may enter Planned.
 // An old agent could already have created storage after writing ExternalID.
 func freshRequest(part *storagev1alpha1.NVMePartition) bool {
 	s := part.Status
-	return s.AllocationPhase == "" && s.ExternalID == "" && s.VolumeID == "" && s.NQN == "" &&
+	return !s.InitializationRequired && s.InitializationDurationMillis == 0 && s.AllocationPhase == "" && s.ExternalID == "" && s.VolumeID == "" && s.NQN == "" &&
 		s.PortalIP == "" && s.PortalPort == 0 && backendVolumeIdentity(s) == (plugins.VolumeIdentity{}) &&
 		(s.State == "" || s.State == storagev1alpha1.NVMePartitionStatePending) &&
 		!controllerutil.ContainsFinalizer(part, partitionFinalizer)
@@ -35,7 +37,9 @@ func freshRequest(part *storagev1alpha1.NVMePartition) bool {
 
 func recordedAllocation(part *storagev1alpha1.NVMePartition) bool {
 	s := part.Status
-	if s.AllocationPhase != "" && s.AllocationPhase != allocationVerified && s.AllocationPhase != allocationPublishing {
+	switch s.AllocationPhase {
+	case "", allocationVerified, allocationInitializing, allocationInitialized, allocationPublishing:
+	default:
 		return false
 	}
 	size, err := capacity.RoundUp(part.Spec.Size.Value())
@@ -44,7 +48,8 @@ func recordedAllocation(part *storagev1alpha1.NVMePartition) bool {
 }
 
 func sameAllocation(a, b storagev1alpha1.NVMePartitionStatus) bool {
-	return a.AllocationPhase == b.AllocationPhase && a.ExternalID == b.ExternalID && a.VolumeID == b.VolumeID &&
+	return a.InitializationRequired == b.InitializationRequired && a.InitializationDurationMillis == b.InitializationDurationMillis &&
+		a.PortalIP == b.PortalIP && a.PortalPort == b.PortalPort && a.AllocationPhase == b.AllocationPhase && a.ExternalID == b.ExternalID && a.VolumeID == b.VolumeID &&
 		a.NQN == b.NQN && a.PlacementFingerprint == b.PlacementFingerprint && backendVolumeIdentity(a) == backendVolumeIdentity(b)
 }
 
@@ -255,6 +260,9 @@ func (a allocation) resolve(ctx context.Context) error {
 	s := a.part.Status
 	var id plugins.VolumeIdentity
 	var err error
+	if err := validateInitialization(s); err != nil {
+		return err
+	}
 	switch s.AllocationPhase {
 	case allocationPlanned, allocationPreparing:
 		if backendVolumeIdentity(s) != (plugins.VolumeIdentity{}) || s.NQN != "" || s.State == storagev1alpha1.NVMePartitionStateExported {
@@ -264,9 +272,8 @@ func (a allocation) resolve(ctx context.Context) error {
 			return err
 		}
 		id, err = a.create(ctx)
-	case allocationCreating, allocationVerified, allocationPublishing, "":
-		// Includes interrupted creation and legacy objects. No setup, wipe
-		// or create calls are permitted in this branch.
+	case allocationCreating, allocationVerified, allocationInitializing, allocationInitialized, allocationPublishing, "":
+		// Inspection never creates a replacement for an existing volume.
 		id, err = a.verified(ctx)
 		if err == nil {
 			err = a.validateOwner()
@@ -280,6 +287,11 @@ func (a allocation) resolve(ctx context.Context) error {
 	phase := a.part.Status.AllocationPhase
 	if phase == allocationCreating {
 		if err := a.advance(ctx, allocationVerified, id); err != nil {
+			return err
+		}
+	}
+	if a.part.Status.AllocationPhase == allocationVerified || a.part.Status.AllocationPhase == allocationInitializing {
+		if err := a.initialize(ctx, id); err != nil {
 			return err
 		}
 	}
@@ -313,6 +325,9 @@ func (p *PartitionManager) verifyExportedStorage(ctx context.Context, part *stor
 	}
 	op := allocation{manager: p, part: part, device: device, controller: observed, volume: resolved.volumeManager, size: size}
 	if err := op.validateOwner(); err != nil {
+		return err
+	}
+	if err := validateInitialization(part.Status); err != nil {
 		return err
 	}
 	if phase := part.Status.AllocationPhase; phase != "" && phase != allocationPublishing {
