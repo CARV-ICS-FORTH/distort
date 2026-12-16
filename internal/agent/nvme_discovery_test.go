@@ -260,3 +260,22 @@ func TestDiscoveryReturnsSafePartialKernelResults(t *testing.T) {
 		t.Fatalf("safe partial result = %#v, want the valid controller", devices)
 	}
 }
+
+func TestF29ExcludedDuplicateStillBlocksDiscovery(t *testing.T) {
+	allowed := setupDiscoveryFixture(t)
+	t.Setenv("NVME_ALLOWED_DEVICES", allowed)
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "pidof"), []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
+	controller := filepath.Join(sysClassNVMe, "nvme1")
+	writeDiscoveryFile(t, controller+"/transport", "pcie")
+	writeDiscoveryFile(t, controller+"/serial", "SERIAL-1")
+	if err := os.Symlink("../../../devices/pci0000:00/0000:02:00.0", controller+"/device"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := DiscoverNVMe(); err == nil || len(got) != 0 {
+		t.Fatalf("duplicate ignored behind allow list: %v, %v", got, err)
+	}
+}

@@ -28,15 +28,18 @@ import (
 const testNQN = "nqn.test"
 
 type countingBackend struct {
-	setupCalls atomic.Int32
+	exportCalls atomic.Int32
+	setupError  error
+	setupCalls  atomic.Int32
 }
 
 func (b *countingBackend) Name() string { return "claim-counting-backend" }
-func (b *countingBackend) SetupDevice(context.Context, string, string, map[string]string) error {
+func (b *countingBackend) SetupDevice(context.Context, plugins.DeviceBinding, map[string]string) error {
 	b.setupCalls.Add(1)
-	return nil
+	return b.setupError
 }
 func (b *countingBackend) ExportVolume(context.Context, string, string, string, int, map[string]string) (string, error) {
+	b.exportCalls.Add(1)
 	return testNQN, nil
 }
 func (b *countingBackend) UnexportVolume(context.Context, string) error              { return nil }
@@ -49,7 +52,7 @@ type transientSetupBackend struct {
 type unavailableExportBackend struct{}
 
 func (b *unavailableExportBackend) Name() string { return "unavailable-export-backend" }
-func (b *unavailableExportBackend) SetupDevice(context.Context, string, string, map[string]string) error {
+func (b *unavailableExportBackend) SetupDevice(context.Context, plugins.DeviceBinding, map[string]string) error {
 	return nil
 }
 func (b *unavailableExportBackend) ExportVolume(context.Context, string, string, string, int, map[string]string) (string, error) {
@@ -64,7 +67,7 @@ func (b *unavailableExportBackend) CheckExport(context.Context, string, string, 
 }
 
 func (b *transientSetupBackend) Name() string { return "transient-setup-backend" }
-func (b *transientSetupBackend) SetupDevice(context.Context, string, string, map[string]string) error {
+func (b *transientSetupBackend) SetupDevice(context.Context, plugins.DeviceBinding, map[string]string) error {
 	if b.setupCalls.Add(1) == 1 {
 		return errors.New("temporary driver binding failure")
 	}
@@ -79,7 +82,8 @@ func (b *transientSetupBackend) ReconcileHostAccess(context.Context, string, str
 }
 
 type countingVolumeManager struct {
-	setupCalls atomic.Int32
+	createCalls atomic.Int32
+	setupCalls  atomic.Int32
 }
 
 func (m *countingVolumeManager) Name() string { return "claim-counting-manager" }
@@ -88,6 +92,7 @@ func (m *countingVolumeManager) SetupStorage(context.Context, string, string) er
 	return nil
 }
 func (m *countingVolumeManager) CreateVolume(context.Context, string, string, string, int64) (plugins.VolumeIdentity, error) {
+	m.createCalls.Add(1)
 	return plugins.VolumeIdentity{BackendVolumeID: "/dev/test", CapacityBytes: 1024 * 1024 * 1024}, nil
 }
 func (m *countingVolumeManager) DeleteVolume(context.Context, string, string, string, plugins.VolumeIdentity) error {
@@ -100,7 +105,7 @@ type namedTestBackend struct {
 }
 
 func (b *namedTestBackend) Name() string { return b.name }
-func (b *namedTestBackend) SetupDevice(context.Context, string, string, map[string]string) error {
+func (b *namedTestBackend) SetupDevice(context.Context, plugins.DeviceBinding, map[string]string) error {
 	return nil
 }
 func (b *namedTestBackend) ExportVolume(context.Context, string, string, string, int, map[string]string) (string, error) {
@@ -186,6 +191,9 @@ func newPartitionManagerClient(t *testing.T, objects ...client.Object) client.Cl
 	}
 	hasRDMANode := false
 	for _, object := range objects {
+		if object.GetUID() == "" {
+			object.SetUID(types.UID("test-" + object.GetName() + "-uid"))
+		}
 		if node, ok := object.(*storagev1alpha1.RDMAStorageNode); ok && node.Name == "node-a" {
 			hasRDMANode = true
 		}
@@ -230,7 +238,7 @@ func authorizeTestPlacement(partition *storagev1alpha1.NVMePartition) {
 type recordingHostAccessBackend struct{ hosts []string }
 
 func (b *recordingHostAccessBackend) Name() string { return "host-access-test" }
-func (b *recordingHostAccessBackend) SetupDevice(context.Context, string, string, map[string]string) error {
+func (b *recordingHostAccessBackend) SetupDevice(context.Context, plugins.DeviceBinding, map[string]string) error {
 	return nil
 }
 func (b *recordingHostAccessBackend) ExportVolume(context.Context, string, string, string, int, map[string]string) (string, error) {
@@ -455,7 +463,7 @@ func TestPartitionManagerRequiresManagerAuthorizationForMatchingLiveClaim(t *tes
 		},
 	}
 	testClient := newPartitionManagerClient(t, claim, device, partition)
-	reconciler := &PartitionManager{Client: testClient, NodeName: "node-a"}
+	reconciler := &PartitionManager{Client: testClient, NodeName: "node-a", probe: testControllerProbe(t, claim.Spec.SerialNumber)}
 	_, _ = reconciler.Reconcile(context.Background(), reconcile.Request{
 		NamespacedName: types.NamespacedName{Name: partition.Name, Namespace: partition.Namespace},
 	})
@@ -518,7 +526,7 @@ func TestPartitionManagerRecoversExistingAllocationWhileDeviceIsTemporarilyUnava
 		},
 	}
 	partition := &storagev1alpha1.NVMePartition{
-		ObjectMeta: metav1.ObjectMeta{Name: "recovering-volume", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "recovering-volume", Namespace: "default", UID: "recovery-uid"},
 		Spec: storagev1alpha1.NVMePartitionSpec{
 			Size: resource.MustParse("100Mi"), NodeName: "node-a",
 			ParentDeviceSerialNumber: claim.Spec.SerialNumber, ClaimRef: claimRef,
@@ -529,7 +537,7 @@ func TestPartitionManagerRecoversExistingAllocationWhileDeviceIsTemporarilyUnava
 		},
 	}
 	testClient := newPartitionManagerClient(t, claim, device, partition)
-	reconciler := &PartitionManager{Client: testClient, NodeName: "node-a"}
+	reconciler := &PartitionManager{Client: testClient, NodeName: "node-a", probe: testControllerProbe(t, claim.Spec.SerialNumber)}
 	_, _ = reconciler.Reconcile(context.Background(), reconcile.Request{
 		NamespacedName: types.NamespacedName{Name: partition.Name, Namespace: partition.Namespace},
 	})
@@ -576,12 +584,6 @@ func TestInvalidPluginConfigurationBecomesTerminalStatus(t *testing.T) {
 }
 
 func TestRetryablePartitionFailureIsAttemptedAgain(t *testing.T) {
-	oldDiscover := discoverProvisioningNVMe
-	discoverProvisioningNVMe = func() ([]HardwareNVMe, error) {
-		return nil, errors.New("temporary device rediscovery failure")
-	}
-	t.Cleanup(func() { discoverProvisioningNVMe = oldDiscover })
-
 	backend := &transientSetupBackend{}
 	manager := &countingVolumeManager{}
 	plugins.RegisterTargetBackend(backend)
@@ -612,6 +614,14 @@ func TestRetryablePartitionFailureIsAttemptedAgain(t *testing.T) {
 	authorizeTestPlacement(partition)
 	testClient := newPartitionManagerClient(t, claim, device, partition)
 	reconciler := &PartitionManager{Client: testClient, NodeName: "node-a"}
+	reconciler.probe = testControllerProbe(t, claim.Spec.SerialNumber)
+	scan := reconciler.probe.scan
+	reconciler.probe.scan = func(policy discoveryPolicy) ([]HardwareNVMe, error) {
+		if backend.setupCalls.Load() >= 2 {
+			return nil, errors.New("temporary device rediscovery failure")
+		}
+		return scan(policy)
+	}
 	request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(partition)}
 	if _, err := reconciler.Reconcile(context.Background(), request); err == nil {
 		t.Fatal("temporary SetupDevice failure unexpectedly returned nil")

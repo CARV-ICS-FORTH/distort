@@ -1019,14 +1019,14 @@ esac`, nqn, callsPath)
 	}
 }
 
-func TestKernelSetupDeviceReturnsSPDKResetFailure(t *testing.T) {
-	oldReset := resetSPDKDevice
-	resetSPDKDevice = func(context.Context, string) error { return syscall.EIO }
-	t.Cleanup(func() { resetSPDKDevice = oldReset })
-
-	err := (&KernelBackend{}).SetupDevice(context.Background(), "0000:01:00.0", "nvme0", nil)
-	if err == nil || !strings.Contains(err.Error(), "input/output error") {
-		t.Fatalf("SetupDevice error = %v, want reset failure", err)
+func TestKernelSetupDeviceRequiresVerifiedBinding(t *testing.T) {
+	b := &KernelBackend{}
+	fail := func() error { return syscall.EIO }
+	if err := b.SetupDevice(t.Context(), DeviceBinding{Recheck: fail}, nil); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("inspection failure ignored: %v", err)
+	}
+	if err := b.SetupDevice(t.Context(), DeviceBinding{Userspace: true, Recheck: func() error { return nil }}, nil); err == nil {
+		t.Fatal("userspace controller accepted for kernel setup")
 	}
 }
 
@@ -1260,5 +1260,65 @@ esac`, capture, capture)
 	}
 	if identity.CapacityBytes != capacity.AllocationUnitBytes {
 		t.Fatalf("allocated capacity = %d, want %d", identity.CapacityBytes, capacity.AllocationUnitBytes)
+	}
+}
+
+func TestF29SPDKDriverBoundary(t *testing.T) {
+	dir := t.TempDir()
+	trace := filepath.Join(dir, "calls")
+	t.Setenv("TRACE", trace)
+	t.Setenv("FORCE", "1")
+	oldSetup, oldRPC, oldInspect := spdkSetupExecutable, spdkRPCExecutable, inspectSPDKProcess
+	t.Cleanup(func() {
+		spdkSetupExecutable, spdkRPCExecutable, inspectSPDKProcess = oldSetup, oldRPC, oldInspect
+	})
+	inspectSPDKProcess = func() (spdkProcessState, error) {
+		return spdkProcessState{running: true, coreMask: "0x1"}, nil
+	}
+	spdkSetupExecutable = writeTestExecutable(t, dir, "setup.sh", `
+echo "setup $PCI_ALLOWED ${FORCE:-off} $#" >> "$TRACE"
+exit "${SETUP_RC:-0}"`)
+	spdkRPCExecutable = writeTestExecutable(t, dir, "rpc.py", `
+case "$1" in
+  rpc_get_methods) echo '[]' ;;
+  bdev_nvme_get_controllers) echo '[]' ;;
+  bdev_nvme_attach_controller) echo "attach" >> "$TRACE"; exit "${ATTACH_RC:-0}" ;;
+  *) exit 2 ;;
+esac`)
+	for _, tc := range []struct {
+		name, trace string
+		userspace   bool
+		want        error
+	}{
+		{"stale", "", false, syscall.EIO},
+		{"bind failed", "setup 0000:01:00.0 off 0\n", false, ErrBindingUncertain},
+		{"attach failed", "setup 0000:01:00.0 off 0\nattach\n", false, ErrBindingUncertain},
+		{"valid", "setup 0000:01:00.0 off 0\nattach\n", false, nil},
+		{"reattach", "attach\n", true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(trace, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "bind failed" {
+				t.Setenv("SETUP_RC", "1")
+			}
+			if tc.name == "attach failed" {
+				t.Setenv("ATTACH_RC", "1")
+			}
+			binding := DeviceBinding{Name: "disk", PCIAddress: "0000:01:00.0", Userspace: tc.userspace, Recheck: func() error {
+				if tc.name == "stale" {
+					return syscall.EIO
+				}
+				return nil
+			}}
+			err := (&SPDKBackend{}).SetupDevice(t.Context(), binding, nil)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if calls, err := os.ReadFile(trace); err != nil || string(calls) != tc.trace {
+				t.Fatalf("unexpected setup or RPC calls %q (%v), want %q", calls, err, tc.trace)
+			}
+		})
 	}
 }

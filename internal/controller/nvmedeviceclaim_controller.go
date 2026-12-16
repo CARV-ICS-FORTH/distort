@@ -18,7 +18,7 @@ package controller
 
 import (
 	"context"
-	"strings"
+	"fmt"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -47,7 +47,15 @@ const (
 // NVMeDeviceClaimReconciler reconciles a NVMeDeviceClaim object
 type NVMeDeviceClaimReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme    *runtime.Scheme
+	APIReader client.Reader
+}
+
+func (r *NVMeDeviceClaimReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -72,12 +80,12 @@ func (r *NVMeDeviceClaimReconciler) claimsForDevice(ctx context.Context, object 
 		return nil
 	}
 	var claims storagev1alpha1.NVMeDeviceClaimList
-	if err := r.List(ctx, &claims); err != nil {
+	if err := r.reader().List(ctx, &claims); err != nil {
 		return nil
 	}
 	requests := make([]reconcile.Request, 0)
 	for i := range claims.Items {
-		if strings.EqualFold(claims.Items[i].Spec.SerialNumber, device.Spec.SerialNumber) {
+		if claims.Items[i].Spec.SerialNumber == device.Spec.SerialNumber {
 			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&claims.Items[i])})
 		}
 	}
@@ -96,7 +104,7 @@ func (r *NVMeDeviceClaimReconciler) claimForPartition(_ context.Context, object 
 }
 
 func deviceIsPresent(device *storagev1alpha1.NVMeDevice) bool {
-	if device.Status.State == storagev1alpha1.NVMeDeviceStateUnavailable {
+	if !device.DeletionTimestamp.IsZero() || device.Status.State == storagev1alpha1.NVMeDeviceStateUnavailable {
 		return false
 	}
 	condition := meta.FindStatusCondition(device.Status.Conditions, deviceReadyCondition)
@@ -115,8 +123,11 @@ func (r *NVMeDeviceClaimReconciler) updateClaimStatus(
 	conditionStatus metav1.ConditionStatus, reason, message string,
 ) error {
 	var latest storagev1alpha1.NVMeDeviceClaim
-	if err := r.Get(ctx, client.ObjectKeyFromObject(claim), &latest); err != nil {
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(claim), &latest); err != nil {
 		return err
+	}
+	if latest.UID != claim.UID || latest.ResourceVersion != claim.ResourceVersion || !latest.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("claim %s changed during binding", claim.Name)
 	}
 	base := latest.DeepCopy()
 	latest.Status.Active = active
@@ -126,7 +137,7 @@ func (r *NVMeDeviceClaimReconciler) updateClaimStatus(
 		Type: claimBoundCondition, Status: conditionStatus, ObservedGeneration: latest.Generation,
 		Reason: reason, Message: message,
 	})
-	return r.Status().Patch(ctx, &latest, client.MergeFrom(base))
+	return r.Status().Patch(ctx, &latest, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 func (r *NVMeDeviceClaimReconciler) releaseDevice(ctx context.Context, claim *storagev1alpha1.NVMeDeviceClaim, device *storagev1alpha1.NVMeDevice) error {
@@ -140,7 +151,7 @@ func (r *NVMeDeviceClaimReconciler) releaseDevice(ctx context.Context, claim *st
 	} else {
 		device.Status.State = storagev1alpha1.NVMeDeviceStateUnavailable
 	}
-	return r.Status().Patch(ctx, device, client.MergeFrom(base))
+	return r.Status().Patch(ctx, device, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 func (r *NVMeDeviceClaimReconciler) finalizeClaim(ctx context.Context, claim *storagev1alpha1.NVMeDeviceClaim) (ctrl.Result, error) {
@@ -149,7 +160,7 @@ func (r *NVMeDeviceClaimReconciler) finalizeClaim(ctx context.Context, claim *st
 		return ctrl.Result{}, nil
 	}
 	var partitions storagev1alpha1.NVMePartitionList
-	if err := r.List(ctx, &partitions); err != nil {
+	if err := r.reader().List(ctx, &partitions); err != nil {
 		return ctrl.Result{}, err
 	}
 	for i := range partitions.Items {
@@ -161,7 +172,7 @@ func (r *NVMeDeviceClaimReconciler) finalizeClaim(ctx context.Context, claim *st
 	}
 	if claim.Status.MatchedDevice != "" {
 		var device storagev1alpha1.NVMeDevice
-		if err := r.Get(ctx, client.ObjectKey{Name: claim.Status.MatchedDevice}, &device); err != nil {
+		if err := r.reader().Get(ctx, client.ObjectKey{Name: claim.Status.MatchedDevice}, &device); err != nil {
 			if !apierrors.IsNotFound(err) {
 				return ctrl.Result{}, err
 			}
@@ -172,7 +183,7 @@ func (r *NVMeDeviceClaimReconciler) finalizeClaim(ctx context.Context, claim *st
 	}
 	// Release additional exact-UID ownership left by an interrupted move.
 	var devices storagev1alpha1.NVMeDeviceList
-	if err := r.List(ctx, &devices); err != nil {
+	if err := r.reader().List(ctx, &devices); err != nil {
 		return ctrl.Result{}, err
 	}
 	for i := range devices.Items {
@@ -185,13 +196,13 @@ func (r *NVMeDeviceClaimReconciler) finalizeClaim(ctx context.Context, claim *st
 	}
 	base := claim.DeepCopy()
 	controllerutil.RemoveFinalizer(claim, claimFinalizer)
-	return ctrl.Result{}, r.Patch(ctx, claim, client.MergeFrom(base))
+	return ctrl.Result{}, r.Patch(ctx, claim, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 func (r *NVMeDeviceClaimReconciler) reconcileClaimBinding(ctx context.Context, claim *storagev1alpha1.NVMeDeviceClaim) (ctrl.Result, error) {
 	logger := logf.FromContext(ctx)
 	var deviceList storagev1alpha1.NVMeDeviceList
-	if err := r.List(ctx, &deviceList); err != nil {
+	if err := r.reader().List(ctx, &deviceList); err != nil {
 		logger.Error(err, "Unable to list NVMeDevices")
 		return ctrl.Result{}, err
 	}
@@ -200,7 +211,7 @@ func (r *NVMeDeviceClaimReconciler) reconcileClaimBinding(ctx context.Context, c
 	present := make([]*storagev1alpha1.NVMeDevice, 0)
 	for i := range deviceList.Items {
 		dev := &deviceList.Items[i]
-		if strings.EqualFold(dev.Spec.SerialNumber, claim.Spec.SerialNumber) {
+		if dev.Spec.SerialNumber == claim.Spec.SerialNumber {
 			matching = append(matching, dev)
 			if deviceIsPresent(dev) {
 				present = append(present, dev)
@@ -237,10 +248,17 @@ func (r *NVMeDeviceClaimReconciler) reconcileClaimBinding(ctx context.Context, c
 		return ctrl.Result{RequeueAfter: claimRequeueInterval}, nil
 	}
 
+	var current storagev1alpha1.NVMeDeviceClaim
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(claim), &current); err != nil {
+		return ctrl.Result{}, err
+	}
+	if current.UID != claim.UID || current.ResourceVersion != claim.ResourceVersion || !current.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, fmt.Errorf("claim %s changed before acquisition", claim.Name)
+	}
 	base := device.DeepCopy()
 	device.Status.State = storagev1alpha1.NVMeDeviceStateClaimed
 	device.Status.ClaimRef = &storagev1alpha1.NVMeDeviceClaimReference{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID}
-	if err := r.Status().Patch(ctx, device, client.MergeFrom(base)); err != nil {
+	if err := r.Status().Patch(ctx, device, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return ctrl.Result{}, err
 	}
 	for _, old := range matching {
@@ -261,7 +279,7 @@ func (r *NVMeDeviceClaimReconciler) reconcileClaimBinding(ctx context.Context, c
 // Reconcile matches NVMeDeviceClaims to NVMeDevices based on SerialNumber.
 func (r *NVMeDeviceClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var claim storagev1alpha1.NVMeDeviceClaim
-	if err := r.Get(ctx, req.NamespacedName, &claim); err != nil {
+	if err := r.reader().Get(ctx, req.NamespacedName, &claim); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !claim.DeletionTimestamp.IsZero() {

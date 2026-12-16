@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -85,13 +86,16 @@ func backendVolumeIdentity(status storagev1alpha1.NVMePartitionStatus) plugins.V
 // PartitionManager watches for NVMePartitions assigned to this node and acts on them.
 type PartitionManager struct {
 	client.Client
-	NodeName string
+	NodeName         string
+	APIReader        client.Reader
+	probe            *controllerProbe
+	verifiedBindings sync.Map
 }
 
 func (p *PartitionManager) attachmentForPartition(ctx context.Context, partition *storagev1alpha1.NVMePartition) (*storagev1alpha1.NVMeVolumeAttachment, error) {
 	var attachment storagev1alpha1.NVMeVolumeAttachment
 	key := types.NamespacedName{Namespace: partition.Namespace, Name: attachmentidentity.Name(partition.UID)}
-	if err := p.Get(ctx, key, &attachment); err != nil {
+	if err := p.reader().Get(ctx, key, &attachment); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
@@ -104,7 +108,7 @@ func (p *PartitionManager) setAttachmentCondition(ctx context.Context, key types
 	conditionStatus metav1.ConditionStatus, reason, message string,
 ) error {
 	var latest storagev1alpha1.NVMeVolumeAttachment
-	if err := p.Get(ctx, key, &latest); err != nil {
+	if err := p.reader().Get(ctx, key, &latest); err != nil {
 		return client.IgnoreNotFound(err)
 	}
 	base := latest.DeepCopy()
@@ -171,7 +175,7 @@ func (p *PartitionManager) releaseAttachmentAfterUnexport(ctx context.Context, p
 		if err := p.Delete(ctx, attachment); err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
-		if err := p.Get(ctx, client.ObjectKeyFromObject(attachment), attachment); err != nil {
+		if err := p.reader().Get(ctx, client.ObjectKeyFromObject(attachment), attachment); err != nil {
 			return client.IgnoreNotFound(err)
 		}
 	}
@@ -183,29 +187,22 @@ func (p *PartitionManager) releaseAttachmentAfterUnexport(ctx context.Context, p
 	return nil
 }
 
-func (p *PartitionManager) updatePartitionStatus(ctx context.Context, key types.NamespacedName, updateFn func(status *storagev1alpha1.NVMePartitionStatus)) error {
+func (p *PartitionManager) updatePartitionStatus(ctx context.Context, original *storagev1alpha1.NVMePartition, updateFn func(status *storagev1alpha1.NVMePartitionStatus)) error {
 	var latest storagev1alpha1.NVMePartition
-	if err := p.Get(ctx, key, &latest); err != nil {
+	if err := p.reader().Get(ctx, client.ObjectKeyFromObject(original), &latest); err != nil {
 		return err
+	}
+	if latest.UID != original.UID || latest.Generation != original.Generation || !latest.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("partition %s changed before status update", original.Name)
 	}
 	base := latest.DeepCopy()
 	updateFn(&latest.Status)
-	return p.Status().Patch(ctx, &latest, client.MergeFrom(base))
-}
-
-func (p *PartitionManager) updateDeviceStatus(ctx context.Context, key types.NamespacedName, updateFn func(status *storagev1alpha1.NVMeDeviceStatus)) error {
-	var latest storagev1alpha1.NVMeDevice
-	if err := p.Get(ctx, key, &latest); err != nil {
-		return err
-	}
-	base := latest.DeepCopy()
-	updateFn(&latest.Status)
-	return p.Status().Patch(ctx, &latest, client.MergeFrom(base))
+	return p.Status().Patch(ctx, &latest, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 func (p *PartitionManager) rdmaEndpoint(ctx context.Context) (string, error) {
 	var node storagev1alpha1.RDMAStorageNode
-	if err := p.Get(ctx, types.NamespacedName{Name: p.NodeName}, &node); err != nil {
+	if err := p.reader().Get(ctx, types.NamespacedName{Name: p.NodeName}, &node); err != nil {
 		return "", fmt.Errorf("resolve RDMAStorageNode %s: %w", p.NodeName, err)
 	}
 	if err := rdmahealth.Validate(&node, time.Now()); err != nil {
@@ -220,8 +217,16 @@ func claimReferencesEqual(a, b *storagev1alpha1.NVMeDeviceClaimReference) bool {
 }
 
 func (p *PartitionManager) verifyProvisioningAuthorization(ctx context.Context, partition *storagev1alpha1.NVMePartition) (*storagev1alpha1.NVMeDevice, error) {
-	recoveringExistingAllocation := partition.Status.ExternalID != "" || partition.Status.BackendVolumeID != ""
-	if !recoveringExistingAllocation && !placementauth.IsAuthorized(partition) {
+	var current storagev1alpha1.NVMePartition
+	if err := p.reader().Get(ctx, client.ObjectKeyFromObject(partition), &current); err != nil {
+		return nil, err
+	}
+	if current.UID == "" || current.UID != partition.UID || current.Generation != partition.Generation || !current.DeletionTimestamp.IsZero() || current.Spec.NodeName != p.NodeName {
+		return nil, fmt.Errorf("NVMePartition %s changed or is terminating", partition.Name)
+	}
+	partition = &current
+	recoveringExistingAllocation := partition.Status.BackendVolumeID != ""
+	if (!recoveringExistingAllocation || partition.Status.PlacementFingerprint != "") && !placementauth.IsAuthorized(partition) {
 		return nil, fmt.Errorf("NVMePartition %s placement was not authorized by the management controller", partition.Name)
 	}
 	claimRef := partition.Spec.ClaimRef
@@ -232,9 +237,14 @@ func (p *PartitionManager) verifyProvisioningAuthorization(ctx context.Context, 
 		return nil, fmt.Errorf("NVMePartition %s is missing ParentDeviceSerialNumber", partition.Name)
 	}
 
+	return p.verifyDeviceOwner(ctx, partition, recoveringExistingAllocation)
+}
+
+func (p *PartitionManager) verifyDeviceOwner(ctx context.Context, partition *storagev1alpha1.NVMePartition, recoveringExistingAllocation bool) (*storagev1alpha1.NVMeDevice, error) {
+	claimRef := partition.Spec.ClaimRef
 	var claim storagev1alpha1.NVMeDeviceClaim
 	claimKey := types.NamespacedName{Namespace: claimRef.Namespace, Name: claimRef.Name}
-	if err := p.Get(ctx, claimKey, &claim); err != nil {
+	if err := p.reader().Get(ctx, claimKey, &claim); err != nil {
 		return nil, fmt.Errorf("resolve owning NVMeDeviceClaim %s: %w", claimKey, err)
 	}
 	if claim.UID != claimRef.UID {
@@ -244,19 +254,22 @@ func (p *PartitionManager) verifyProvisioningAuthorization(ctx context.Context, 
 		return nil, fmt.Errorf("NVMeDeviceClaim %s is being deleted", claimKey)
 	}
 	if claim.Status.MatchedDevice == "" || claim.Status.NodeName != partition.Spec.NodeName ||
-		!strings.EqualFold(claim.Spec.SerialNumber, partition.Spec.ParentDeviceSerialNumber) {
+		claim.Spec.SerialNumber != partition.Spec.ParentDeviceSerialNumber {
 		return nil, fmt.Errorf("NVMeDeviceClaim %s does not match the assigned device identity", claimKey)
+	}
+	if bound := meta.FindStatusCondition(claim.Status.Conditions, "Bound"); bound != nil && bound.ObservedGeneration != claim.Generation {
+		return nil, fmt.Errorf("stale claim binding for %s", claimKey)
 	}
 	if !claim.Status.Active && !recoveringExistingAllocation {
 		return nil, fmt.Errorf("NVMeDeviceClaim %s is not actively bound to NVMeDevice %s", claimKey, claim.Status.MatchedDevice)
 	}
 
 	var device storagev1alpha1.NVMeDevice
-	if err := p.Get(ctx, types.NamespacedName{Name: claim.Status.MatchedDevice}, &device); err != nil {
+	if err := p.reader().Get(ctx, types.NamespacedName{Name: claim.Status.MatchedDevice}, &device); err != nil {
 		return nil, fmt.Errorf("resolve parent NVMeDevice %s: %w", claim.Status.MatchedDevice, err)
 	}
-	if device.Spec.NodeName != partition.Spec.NodeName ||
-		!strings.EqualFold(device.Spec.SerialNumber, partition.Spec.ParentDeviceSerialNumber) {
+	if device.UID == "" || !device.DeletionTimestamp.IsZero() || device.Spec.NodeName != partition.Spec.NodeName ||
+		device.Spec.SerialNumber != partition.Spec.ParentDeviceSerialNumber {
 		return nil, fmt.Errorf("NVMeDevice %s does not match the assigned node and serial", device.Name)
 	}
 	if device.Status.State != storagev1alpha1.NVMeDeviceStateClaimed && !recoveringExistingAllocation {
@@ -275,7 +288,7 @@ func (p *PartitionManager) setClaimAuthorizationCondition(
 	conditionStatus metav1.ConditionStatus,
 	reason, message string,
 ) error {
-	return p.updatePartitionStatus(ctx, types.NamespacedName{Name: partition.Name, Namespace: partition.Namespace}, func(status *storagev1alpha1.NVMePartitionStatus) {
+	return p.updatePartitionStatus(ctx, partition, func(status *storagev1alpha1.NVMePartitionStatus) {
 		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 			Type:               claimAuthorizationCondition,
 			Status:             conditionStatus,
@@ -293,7 +306,7 @@ func (p *PartitionManager) rejectUnauthorizedProvisioning(
 ) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	reason := "ClaimOwnershipInvalid"
-	if partition.Status.ExternalID == "" && partition.Status.BackendVolumeID == "" && !placementauth.IsAuthorized(partition) {
+	if partition.Status.BackendVolumeID == "" && !placementauth.IsAuthorized(partition) {
 		reason = placementNotAuthorizedReason
 	}
 	logger.Error(err, "Refused to provision unauthorized NVMePartition", "partition", partition.Name, "reason", reason)
@@ -317,7 +330,7 @@ func (p *PartitionManager) recordProvisioningFailure(
 	} else {
 		reason = "Retryable" + reason
 	}
-	statusErr := p.updatePartitionStatus(ctx, client.ObjectKeyFromObject(partition), func(status *storagev1alpha1.NVMePartitionStatus) {
+	statusErr := p.updatePartitionStatus(ctx, partition, func(status *storagev1alpha1.NVMePartitionStatus) {
 		status.State = storagev1alpha1.NVMePartitionStateFailed
 		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 			Type: partitionProvisioningCondition, Status: metav1.ConditionFalse,
@@ -385,12 +398,12 @@ func (p *PartitionManager) assignedDeviceName(ctx context.Context, partition *st
 	if claimRef != nil && claimRef.Namespace != "" && claimRef.Name != "" && claimRef.UID != "" {
 		var claim storagev1alpha1.NVMeDeviceClaim
 		claimKey := types.NamespacedName{Namespace: claimRef.Namespace, Name: claimRef.Name}
-		if err := p.Get(ctx, claimKey, &claim); err == nil {
+		if err := p.reader().Get(ctx, claimKey, &claim); err == nil {
 			if claim.UID != claimRef.UID {
 				return "", fmt.Errorf("NVMeDeviceClaim %s UID does not match the allocation", claimKey)
 			}
 			if claim.Status.MatchedDevice != "" && claim.Status.NodeName == partition.Spec.NodeName &&
-				strings.EqualFold(claim.Spec.SerialNumber, partition.Spec.ParentDeviceSerialNumber) {
+				claim.Spec.SerialNumber == partition.Spec.ParentDeviceSerialNumber {
 				return claim.Status.MatchedDevice, nil
 			}
 		} else if !apierrors.IsNotFound(err) {
@@ -399,13 +412,13 @@ func (p *PartitionManager) assignedDeviceName(ctx context.Context, partition *st
 	}
 
 	var devices storagev1alpha1.NVMeDeviceList
-	if err := p.List(ctx, &devices); err != nil {
+	if err := p.reader().List(ctx, &devices); err != nil {
 		return "", fmt.Errorf("list NVMeDevices during cleanup: %w", err)
 	}
 	var matches []string
 	for _, device := range devices.Items {
 		if device.Spec.NodeName == partition.Spec.NodeName &&
-			strings.EqualFold(device.Spec.SerialNumber, partition.Spec.ParentDeviceSerialNumber) {
+			device.Spec.SerialNumber == partition.Spec.ParentDeviceSerialNumber {
 			matches = append(matches, device.Name)
 		}
 	}
@@ -437,7 +450,7 @@ func (p *PartitionManager) resolveDeletionDevice(ctx context.Context, partition 
 		return "", "", fmt.Errorf("discover NVMe devices during teardown: %w", err)
 	}
 	for _, device := range devices {
-		if strings.EqualFold(device.SerialNumber, partition.Spec.ParentDeviceSerialNumber) {
+		if device.SerialNumber == partition.Spec.ParentDeviceSerialNumber {
 			return "/dev/" + device.Name + "n1", device.Name, nil
 		}
 	}
@@ -449,7 +462,7 @@ func (p *PartitionManager) clearInactiveBackend(ctx context.Context, partition *
 		return nil
 	}
 	var partitions storagev1alpha1.NVMePartitionList
-	if err := p.List(ctx, &partitions); err != nil {
+	if err := p.reader().List(ctx, &partitions); err != nil {
 		return fmt.Errorf("list NVMePartitions during teardown: %w", err)
 	}
 	for _, candidate := range partitions.Items {
@@ -463,9 +476,20 @@ func (p *PartitionManager) clearInactiveBackend(ctx context.Context, partition *
 	if err != nil {
 		return err
 	}
-	return p.updateDeviceStatus(ctx, types.NamespacedName{Name: deviceName}, func(status *storagev1alpha1.NVMeDeviceStatus) {
-		status.ActiveBackend = ""
-	})
+	var device storagev1alpha1.NVMeDevice
+	if err := p.reader().Get(ctx, client.ObjectKey{Name: deviceName}, &device); err != nil {
+		return err
+	}
+	if device.Status.ActiveBackend == "" {
+		return nil
+	}
+	if device.Status.ActiveBackend != targetBackendName || device.Spec.NodeName != p.NodeName ||
+		device.Spec.SerialNumber != partition.Spec.ParentDeviceSerialNumber || !claimReferencesEqual(device.Status.ClaimRef, partition.Spec.ClaimRef) {
+		return fmt.Errorf("device %s changed ownership before backend release", deviceName)
+	}
+	base := device.DeepCopy()
+	device.Status.ActiveBackend = ""
+	return p.Status().Patch(ctx, &device, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 func (p *PartitionManager) reconcilePartitionDeletion(
@@ -474,9 +498,9 @@ func (p *PartitionManager) reconcilePartitionDeletion(
 	partition *storagev1alpha1.NVMePartition,
 	resolved resolvedPartitionPlugins,
 	externalID string,
-) (ctrl.Result, error) {
+) error {
 	if !controllerutil.ContainsFinalizer(partition, partitionFinalizer) {
-		return ctrl.Result{}, nil
+		return nil
 	}
 	logger := log.FromContext(ctx)
 	logger.Info("Cleaning up NVMePartition", "partition", partition.Name)
@@ -487,48 +511,50 @@ func (p *PartitionManager) reconcilePartitionDeletion(
 	}
 	if err := resolved.targetBackend.UnexportVolume(ctx, nqn); err != nil {
 		logger.Error(err, "Failed to unexport NVMe target", "nqn", nqn)
-		return ctrl.Result{}, err
+		return err
 	}
 	if err := p.releaseAttachmentAfterUnexport(ctx, partition); err != nil {
 		logger.Error(err, "Failed to release NVMeVolumeAttachment after target removal")
-		return ctrl.Result{}, err
+		return err
 	}
 
 	if partition.Spec.ParentDeviceSerialNumber != "" {
 		devicePath, deviceName, err := p.resolveDeletionDevice(ctx, partition, resolved.targetBackendName)
 		if err != nil {
 			logger.Error(err, "Failed to resolve NVMe device during teardown")
-			return ctrl.Result{}, err
+			return err
 		}
 		identity := backendVolumeIdentity(partition.Status)
 		if err := resolved.volumeManager.DeleteVolume(ctx, devicePath, deviceName, externalID, identity); err != nil {
 			logger.Error(err, "Failed to delete volume from backend", "volume", externalID)
-			return ctrl.Result{}, err
+			return err
 		}
 		if err := p.clearInactiveBackend(ctx, partition, resolved.targetBackendName); err != nil {
 			logger.Error(err, "Failed to clear NVMeDevice active backend")
-			return ctrl.Result{}, err
+			return err
 		}
 	}
 
 	var latest storagev1alpha1.NVMePartition
-	if err := p.Get(ctx, key, &latest); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+	if err := p.reader().Get(ctx, key, &latest); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if latest.UID != partition.UID || latest.Generation != partition.Generation || latest.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("partition changed during teardown")
 	}
 	base := latest.DeepCopy()
 	controllerutil.RemoveFinalizer(&latest, partitionFinalizer)
-	return ctrl.Result{}, p.Patch(ctx, &latest, client.MergeFrom(base))
+	return p.Patch(ctx, &latest, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 func (p *PartitionManager) ensurePartitionIdentityAndFinalizer(
 	ctx context.Context,
-	key types.NamespacedName,
 	partition *storagev1alpha1.NVMePartition,
 	externalID string,
 	volumeID string,
 ) error {
 	if partition.Status.ExternalID != externalID || partition.Status.VolumeID != volumeID {
-		if err := p.updatePartitionStatus(ctx, key, func(status *storagev1alpha1.NVMePartitionStatus) {
+		if err := p.updatePartitionStatus(ctx, partition, func(status *storagev1alpha1.NVMePartitionStatus) {
 			status.ExternalID = externalID
 			status.VolumeID = volumeID
 		}); err != nil {
@@ -540,9 +566,17 @@ func (p *PartitionManager) ensurePartitionIdentityAndFinalizer(
 	if controllerutil.ContainsFinalizer(partition, partitionFinalizer) {
 		return nil
 	}
+	var latest storagev1alpha1.NVMePartition
+	if err := p.reader().Get(ctx, client.ObjectKeyFromObject(partition), &latest); err != nil {
+		return err
+	}
+	if latest.UID != partition.UID || latest.Generation != partition.Generation || !latest.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("partition changed before finalization")
+	}
+	*partition = latest
 	base := partition.DeepCopy()
 	controllerutil.AddFinalizer(partition, partitionFinalizer)
-	return p.Patch(ctx, partition, client.MergeFrom(base))
+	return p.Patch(ctx, partition, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 func (p *PartitionManager) reconcileExportedPartition(
@@ -576,35 +610,15 @@ func (p *PartitionManager) reconcileExportedPartition(
 	return true, ctrl.Result{RequeueAfter: exportedHealthInterval}, nil
 }
 
-var discoverProvisioningNVMe = DiscoverNVMe
-
-func findProvisioningDevice(partition *storagev1alpha1.NVMePartition, targetBackendName string) (string, string, string, error) {
-	devices, err := discoverProvisioningNVMe()
-	if err != nil {
-		return "", "", "DiscoveryFailed", fmt.Errorf("discover NVMe devices: %w", err)
-	}
-	for _, device := range devices {
-		if strings.EqualFold(device.SerialNumber, partition.Spec.ParentDeviceSerialNumber) {
-			path := "/dev/" + device.Name + "n1"
-			if targetBackendName == spdkTargetBackend {
-				path = device.Name
-			}
-			return path, device.Name, "", nil
-		}
-	}
-	return "", "", "DeviceNotFound", fmt.Errorf("NVMe device with serial %s not found on host", partition.Spec.ParentDeviceSerialNumber)
-}
-
 func (p *PartitionManager) persistBackendVolumeIdentity(
 	ctx context.Context,
-	key types.NamespacedName,
 	partition *storagev1alpha1.NVMePartition,
 	created plugins.VolumeIdentity,
 ) error {
 	if backendVolumeIdentity(partition.Status) == created {
 		return nil
 	}
-	if err := p.updatePartitionStatus(ctx, key, func(status *storagev1alpha1.NVMePartitionStatus) {
+	if err := p.updatePartitionStatus(ctx, partition, func(status *storagev1alpha1.NVMePartitionStatus) {
 		status.BackendVolumeID = created.BackendVolumeID
 		status.AllocatedCapacity = *resource.NewQuantity(created.CapacityBytes, resource.BinarySI)
 		status.SPDKBaseBdev = created.BaseBdev
@@ -627,7 +641,6 @@ func (p *PartitionManager) persistBackendVolumeIdentity(
 
 func (p *PartitionManager) provisionPartition(
 	ctx context.Context,
-	key types.NamespacedName,
 	partition *storagev1alpha1.NVMePartition,
 	resolved resolvedPartitionPlugins,
 	externalID string,
@@ -648,33 +661,42 @@ func (p *PartitionManager) provisionPartition(
 		logger.Error(err, "Mismatched backend for target device")
 		return p.retryableProvisioningFailure(ctx, partition, "BackendBusy", err)
 	}
-	if err := resolved.targetBackend.SetupDevice(ctx, device.Spec.PCIAddress, device.Name, partition.Spec.TargetOptions); err != nil {
-		logger.Error(err, "Failed to setup physical device driver for backend")
-		return p.retryableProvisioningFailure(ctx, partition, "DeviceSetupFailed", err)
-	}
-	devicePath, deviceName, failureReason, err := findProvisioningDevice(partition, resolved.targetBackendName)
+	// Lock in serial, then slot order. Different serials may refer to a
+	// single PCI address during a hot swap or a stale inventory update.
+	unlockSlot := lockController("pci/" + device.Spec.PCIAddress)
+	defer unlockSlot()
+	observed, reason, err := p.prepareController(ctx, partition, device, resolved)
 	if err != nil {
-		logger.Error(err, "Failed to locate parent NVMe device")
-		return p.retryableProvisioningFailure(ctx, partition, failureReason, err)
+		if reason == postflightFailure {
+			return p.terminalProvisioningFailure(ctx, partition, reason, err)
+		}
+		return p.retryableProvisioningFailure(ctx, partition, reason, err)
 	}
-	if _, err := p.verifyProvisioningAuthorization(ctx, partition); err != nil {
+	deviceName := observed.Name
+	devicePath := "/dev/" + deviceName + "n1"
+	if observed.SPDK {
+		devicePath = deviceName
+	}
+	device, err = p.revalidateDevice(ctx, partition, device, resolved.targetBackendName)
+	if err != nil {
 		return p.rejectUnauthorizedProvisioning(ctx, partition, err)
 	}
 	if device.Status.ActiveBackend == "" {
-		err := p.updateDeviceStatus(ctx, types.NamespacedName{Name: device.Name}, func(status *storagev1alpha1.NVMeDeviceStatus) {
-			status.ActiveBackend = resolved.targetBackendName
-		})
-		if err != nil {
-			logger.Error(err, "Failed to update NVMeDevice active backend status")
+		base := device.DeepCopy()
+		device.Status.ActiveBackend = resolved.targetBackendName
+		if err := p.Status().Patch(ctx, device, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return p.retryableProvisioningFailure(ctx, partition, "DeviceStatusUpdateFailed", err)
 		}
+	}
+	if err := p.confirmStorageDevice(ctx, partition, device, observed); err != nil {
+		return p.terminalProvisioningFailure(ctx, partition, postflightFailure, err)
 	}
 	if err := resolved.volumeManager.SetupStorage(ctx, devicePath, deviceName); err != nil {
 		logger.Error(err, "Failed to configure storage slicing")
 		return p.retryableProvisioningFailure(ctx, partition, "StorageSetupFailed", err)
 	}
-	if _, err := p.verifyProvisioningAuthorization(ctx, partition); err != nil {
-		return p.rejectUnauthorizedProvisioning(ctx, partition, err)
+	if err := p.confirmStorageDevice(ctx, partition, device, observed); err != nil {
+		return p.terminalProvisioningFailure(ctx, partition, postflightFailure, err)
 	}
 	created, err := resolved.volumeManager.CreateVolume(ctx, devicePath, deviceName, externalID, partition.Spec.Size.Value())
 	if err != nil {
@@ -689,7 +711,7 @@ func (p *PartitionManager) provisionPartition(
 		err := fmt.Errorf("volume manager %s allocated %d bytes, below required %d", resolved.volumeManagerName, created.CapacityBytes, requestedAllocation)
 		return p.terminalProvisioningFailure(ctx, partition, "InsufficientAllocation", err)
 	}
-	if err := p.persistBackendVolumeIdentity(ctx, key, partition, created); err != nil {
+	if err := p.persistBackendVolumeIdentity(ctx, partition, created); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -697,15 +719,15 @@ func (p *PartitionManager) provisionPartition(
 	if err != nil {
 		return p.retryableProvisioningFailure(ctx, partition, "RDMAEndpointUnavailable", err)
 	}
-	if _, err := p.verifyProvisioningAuthorization(ctx, partition); err != nil {
-		return p.rejectUnauthorizedProvisioning(ctx, partition, err)
+	if err := p.confirmStorageDevice(ctx, partition, device, observed); err != nil {
+		return p.terminalProvisioningFailure(ctx, partition, postflightFailure, err)
 	}
 	nqn, err := resolved.targetBackend.ExportVolume(ctx, externalID, created.BackendVolumeID, portalIP, 4420, partition.Spec.TargetOptions)
 	if err != nil {
 		logger.Error(err, "Failed to export volume as target")
 		return p.retryableProvisioningFailure(ctx, partition, "ExportFailed", err)
 	}
-	err = p.updatePartitionStatus(ctx, key, func(status *storagev1alpha1.NVMePartitionStatus) {
+	err = p.updatePartitionStatus(ctx, partition, func(status *storagev1alpha1.NVMePartitionStatus) {
 		status.State = storagev1alpha1.NVMePartitionStateExported
 		status.NQN = nqn
 		status.PortalIP = portalIP
@@ -728,10 +750,27 @@ func (p *PartitionManager) provisionPartition(
 func (p *PartitionManager) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	var partition storagev1alpha1.NVMePartition
-	if err := p.Get(ctx, req.NamespacedName, &partition); err != nil {
+	if err := p.reader().Get(ctx, req.NamespacedName, &partition); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if partition.Spec.NodeName != p.NodeName {
+		return ctrl.Result{}, nil
+	}
+	serial := partition.Spec.ParentDeviceSerialNumber
+	unlock := lockController("serial/" + serial)
+	defer unlock()
+	// Another reconcile may have finished, or the object may have been
+	// replaced, while this request waited for a sibling partition.
+	var current storagev1alpha1.NVMePartition
+	if err := p.reader().Get(ctx, req.NamespacedName, &current); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if current.UID != partition.UID || current.Spec.NodeName != p.NodeName || current.Spec.ParentDeviceSerialNumber != serial {
+		return ctrl.Result{RequeueAfter: partitionRetryInterval}, nil
+	}
+	partition = current
+	if controllerQuarantined(&partition) {
+		logger.Info("Waiting for inspection of quarantined NVMe controller", "partition", req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 	deleting := partition.GetDeletionTimestamp() != nil
@@ -748,7 +787,7 @@ func (p *PartitionManager) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 	externalID, volumeID := identitiesForPartition(&partition)
 	if deleting {
-		return p.reconcilePartitionDeletion(ctx, req.NamespacedName, &partition, resolved, externalID)
+		return ctrl.Result{}, p.reconcilePartitionDeletion(ctx, req.NamespacedName, &partition, resolved, externalID)
 	}
 	if err := storageoptions.Validate(resolved.targetBackendName, partition.Spec.TargetOptions); err != nil {
 		return p.terminalProvisioningFailure(ctx, &partition, "InvalidOptions", err)
@@ -763,7 +802,7 @@ func (p *PartitionManager) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err := p.setClaimAuthorizationCondition(ctx, &partition, metav1.ConditionTrue, "ClaimOwnershipVerified", "The live owning claim authorizes this allocation"); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := p.ensurePartitionIdentityAndFinalizer(ctx, req.NamespacedName, &partition, externalID, volumeID); err != nil {
+	if err := p.ensurePartitionIdentityAndFinalizer(ctx, &partition, externalID, volumeID); err != nil {
 		return ctrl.Result{}, err
 	}
 	handled, result, err := p.reconcileExportedPartition(ctx, &partition, resolved.targetBackend)
@@ -773,7 +812,7 @@ func (p *PartitionManager) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if partition.Status.State == storagev1alpha1.NVMePartitionStateFailed {
 		logger.Info("Retrying failed NVMePartition provisioning")
 	}
-	return p.provisionPartition(ctx, req.NamespacedName, &partition, resolved, externalID, requestedAllocation)
+	return p.provisionPartition(ctx, &partition, resolved, externalID, requestedAllocation)
 }
 
 // SetupWithManager sets up the controller with the Manager.

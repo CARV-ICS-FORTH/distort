@@ -138,3 +138,37 @@ func TestClaimDeletionAcceptsAnAlreadyReleasedDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestF29StaleReleaseCannotClearReplacementOwner(t *testing.T) {
+	claim, device := deletingClaimFixture()
+	c := claimDeletionTestClient(t, interceptor.Funcs{}, claim, device)
+	var stale storagev1alpha1.NVMeDevice
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(device), &stale); err != nil {
+		t.Fatal(err)
+	}
+	replacement := stale.DeepCopy()
+	replacement.Status.ClaimRef.UID = "replacement"
+	if err := c.Status().Update(t.Context(), replacement); err != nil {
+		t.Fatal(err)
+	}
+	r := NVMeDeviceClaimReconciler{Client: c}
+	if err := r.releaseDevice(t.Context(), claim, &stale); !apierrors.IsConflict(err) {
+		t.Fatalf("stale release must conflict, got %v", err)
+	}
+}
+
+func TestF29SerialMatchingIsExact(t *testing.T) {
+	claim, device := deletingClaimFixture()
+	claim.DeletionTimestamp = nil
+	claim.Status = storagev1alpha1.NVMeDeviceClaimStatus{}
+	claim.Spec.SerialNumber = "serial-1"
+	device.Status = storagev1alpha1.NVMeDeviceStatus{State: storagev1alpha1.NVMeDeviceStateAvailable}
+	c := claimDeletionTestClient(t, interceptor.Funcs{}, claim, device)
+	r := NVMeDeviceClaimReconciler{Client: c}
+	if _, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(claim), claim); err != nil || claim.Status.Active {
+		t.Fatalf("case-mismatched claim bound: %+v, %v", claim.Status, err)
+	}
+}

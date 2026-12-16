@@ -66,7 +66,13 @@ func deviceObjectName(nodeName, serialNumber string) (string, error) {
 
 func (r *Reporter) discoverNVMe() ([]HardwareNVMe, error) {
 	if r.discoverDevices != nil {
-		return r.discoverDevices()
+		devices, err := r.discoverDevices()
+		inv := newControllerInventory()
+		for _, d := range devices {
+			inv.observe(d)
+		}
+		safe, collision := inv.unique(devices)
+		return safe, errors.Join(err, collision)
 	}
 	return DiscoverNVMe()
 }
@@ -274,27 +280,28 @@ func (r *Reporter) reportDevices(ctx context.Context) (int64, int64, error) {
 			}
 			logger.Info("Discovered new NVMe device", "device", deviceName, "serial", d.SerialNumber)
 
-			// Initialize Status
-			latest := &storagev1alpha1.NVMeDevice{}
-			err := r.Get(ctx, types.NamespacedName{Name: deviceName}, latest)
-			if err == nil {
-				base := latest.DeepCopy()
-				latest.Status.State = storagev1alpha1.NVMeDeviceStateAvailable
-				latest.Status.FreeCapacity = latest.Spec.TotalCapacity
-				meta.SetStatusCondition(&latest.Status.Conditions, metav1.Condition{
-					Type: hardwareAvailableCondition, Status: metav1.ConditionTrue,
-					ObservedGeneration: latest.Generation, Reason: "DeviceDiscovered",
-					Message: "The reporting agent discovered the NVMe device",
-				})
-				err = r.Status().Patch(ctx, latest, client.MergeFrom(base))
-			}
-			if err != nil {
+			// Use the create response's resource version. A concurrent claim
+			// must win over initialization based on an unclaimed device.
+			base := devCR.DeepCopy()
+			devCR.Status.State = storagev1alpha1.NVMeDeviceStateAvailable
+			devCR.Status.FreeCapacity = devCR.Spec.TotalCapacity
+			meta.SetStatusCondition(&devCR.Status.Conditions, metav1.Condition{
+				Type: hardwareAvailableCondition, Status: metav1.ConditionTrue,
+				ObservedGeneration: devCR.Generation, Reason: "DeviceDiscovered",
+				Message: "The reporting agent discovered the NVMe device",
+			})
+			if err := r.Status().Patch(ctx, devCR, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 				logger.Error(err, "Failed to update NVMeDevice status", "device", deviceName)
+				continue
 			}
 
 			devTotal = d.TotalBytes
 			devFree = d.TotalBytes
 		} else {
+			if devCR.Spec.NodeName != r.NodeName || devCR.Spec.SerialNumber != d.SerialNumber {
+				discoveryErr = errors.Join(discoveryErr, fmt.Errorf("refusing to overwrite conflicting NVMeDevice %s", deviceName))
+				continue
+			}
 			specBase := devCR.DeepCopy()
 			devCR.Spec.NodeName = r.NodeName
 			devCR.Spec.PCIAddress = strings.ToLower(strings.TrimSpace(d.PCIAddress))
@@ -302,7 +309,7 @@ func (r *Reporter) reportDevices(ctx context.Context) (int64, int64, error) {
 			devCR.Spec.Model = d.Model
 			devCR.Spec.TotalCapacity = *resource.NewQuantity(d.TotalBytes, resource.BinarySI)
 			devCR.Spec.NUMANode = d.NUMANode
-			if err := r.Patch(ctx, devCR, client.MergeFrom(specBase)); err != nil {
+			if err := r.Patch(ctx, devCR, client.MergeFromWithOptions(specBase, client.MergeFromWithOptimisticLock{})); err != nil {
 				logger.Error(err, "Failed to refresh NVMeDevice spec", "device", deviceName)
 				continue
 			}
@@ -319,7 +326,7 @@ func (r *Reporter) reportDevices(ctx context.Context) (int64, int64, error) {
 				ObservedGeneration: devCR.Generation, Reason: "DeviceDiscovered",
 				Message: "The reporting agent discovered the NVMe device",
 			})
-			if err := r.Status().Patch(ctx, devCR, client.MergeFrom(statusBase)); err != nil {
+			if err := r.Status().Patch(ctx, devCR, client.MergeFromWithOptions(statusBase, client.MergeFromWithOptimisticLock{})); err != nil {
 				logger.Error(err, "Failed to mark NVMeDevice available", "device", deviceName)
 				continue
 			}
@@ -338,7 +345,8 @@ func (r *Reporter) reportDevices(ctx context.Context) (int64, int64, error) {
 		logger.Error(err, "Failed to list reported NVMeDevices")
 		return nodeTotalCap, nodeFreeCap, errors.Join(discoveryErr, err)
 	}
-	if discoveryErr != nil {
+	var collisions *ambiguousInventory
+	if discoveryErr != nil && !errors.As(discoveryErr, &collisions) {
 		return nodeTotalCap, nodeFreeCap, discoveryErr
 	}
 	for i := range reported.Items {
@@ -349,17 +357,23 @@ func (r *Reporter) reportDevices(ctx context.Context) (int64, int64, error) {
 		if _, ok := seen[dev.Name]; ok {
 			continue
 		}
+		reason, message := "DeviceNotDiscovered", "The reporting agent no longer discovers the NVMe device"
+		if collisions != nil {
+			if collisions.inventory.serials[dev.Spec.SerialNumber] < 2 && collisions.inventory.addresses[strings.ToLower(dev.Spec.PCIAddress)] < 2 {
+				continue
+			}
+			reason, message = "AmbiguousDevice", "Multiple controllers share a reported serial number or PCI address"
+		}
 		base := dev.DeepCopy()
 		dev.Status.State = storagev1alpha1.NVMeDeviceStateUnavailable
 		meta.SetStatusCondition(&dev.Status.Conditions, metav1.Condition{
 			Type: hardwareAvailableCondition, Status: metav1.ConditionFalse,
-			ObservedGeneration: dev.Generation, Reason: "DeviceNotDiscovered",
-			Message: "The reporting agent no longer discovers the NVMe device",
+			ObservedGeneration: dev.Generation, Reason: reason, Message: message,
 		})
-		if err := r.Status().Patch(ctx, dev, client.MergeFrom(base)); err != nil {
+		if err := r.Status().Patch(ctx, dev, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			logger.Error(err, "Failed to mark NVMeDevice unavailable", "device", dev.Name)
 		}
 	}
 
-	return nodeTotalCap, nodeFreeCap, nil
+	return nodeTotalCap, nodeFreeCap, discoveryErr
 }

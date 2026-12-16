@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -17,6 +18,7 @@ import (
 
 // HardwareNVMe represents a discovered physical NVMe namespace mapped into SPDK or Kernel.
 type HardwareNVMe struct {
+	SPDK         bool
 	Name         string // e.g. nvme0 or Nvme0n1
 	PCIAddress   string // e.g. 0000:01:00.0
 	SerialNumber string
@@ -89,6 +91,8 @@ type discoveryPolicy struct {
 	allowed               map[string]struct{}
 	excluded              map[string]struct{}
 	unsafeMountInspection bool
+	observed              *controllerInventory
+	provisioningPCI       string
 }
 
 func parsePCIAddressSet(name, value string) (map[string]struct{}, error) {
@@ -144,32 +148,68 @@ func DiscoverNVMe() ([]HardwareNVMe, error) {
 	if err != nil {
 		return nil, err
 	}
-	var devices []HardwareNVMe
-	seenSerials := make(map[string]bool)
-	// 1. Scan kernel-bound devices from sysfs
-	kernelDevs, kernelErr := discoverKernelNVMeWithPolicy(policy)
-	for _, d := range kernelDevs {
-		serial := strings.ToLower(strings.TrimSpace(d.SerialNumber))
-		if serial != "" && !seenSerials[serial] {
-			devices = append(devices, d)
-			seenSerials[serial] = true
+	return scanControllers(policy)
+}
+
+// Count physical identities before filtering out mounted or excluded devices.
+// Identifiers are case sensitive, like the existing object hash and capacity keys.
+type controllerInventory struct {
+	serials   map[string]int
+	addresses map[string]int
+}
+
+func newControllerInventory() *controllerInventory {
+	return &controllerInventory{serials: map[string]int{}, addresses: map[string]int{}}
+}
+
+func (inv *controllerInventory) observe(d HardwareNVMe) {
+	if inv == nil {
+		return
+	}
+	inv.serials[d.SerialNumber]++
+	inv.addresses[strings.ToLower(d.PCIAddress)]++
+}
+
+// A confirmed collision invalidates previously published records, even
+// when another source failed and absence cannot otherwise be inferred.
+type ambiguousInventory struct {
+	error
+	inventory *controllerInventory
+}
+
+func (inv *controllerInventory) unique(devices []HardwareNVMe) ([]HardwareNVMe, error) {
+	var problems []error
+	for serial, n := range inv.serials {
+		if n > 1 {
+			problems = append(problems, fmt.Errorf("ambiguous NVMe serial %q (%d controllers)", serial, n))
 		}
 	}
-
-	// 2. Scan SPDK-bound devices if SPDK is running
-	spdkDevs, spdkErr := discoverSPDKNVMeWithPolicy(policy)
-	for _, d := range spdkDevs {
-		serial := strings.ToLower(strings.TrimSpace(d.SerialNumber))
-		if serial != "" && !seenSerials[serial] {
-			devices = append(devices, d)
-			seenSerials[serial] = true
+	for address, n := range inv.addresses {
+		if n > 1 {
+			problems = append(problems, fmt.Errorf("ambiguous NVMe PCI address %q (%d controllers)", address, n))
 		}
 	}
-
-	if kernelErr != nil || spdkErr != nil {
-		return devices, &NVMeDiscoveryError{Kernel: kernelErr, SPDK: spdkErr}
+	safe := make([]HardwareNVMe, 0, len(devices))
+	for _, d := range devices {
+		if inv.serials[d.SerialNumber] == 1 && inv.addresses[strings.ToLower(d.PCIAddress)] == 1 {
+			safe = append(safe, d)
+		}
 	}
-	return devices, nil
+	if len(problems) > 0 {
+		return safe, &ambiguousInventory{error: errors.Join(problems...), inventory: inv}
+	}
+	return safe, nil
+}
+
+func scanControllers(policy discoveryPolicy) ([]HardwareNVMe, error) {
+	policy.observed = newControllerInventory()
+	kernel, kerr := discoverKernelNVMeWithPolicy(policy)
+	spdk, serr := discoverSPDKNVMeWithPolicy(policy)
+	devices, err := policy.observed.unique(append(kernel, spdk...))
+	if kerr != nil || serr != nil {
+		err = errors.Join(err, &NVMeDiscoveryError{Kernel: kerr, SPDK: serr})
+	}
+	return devices, err
 }
 
 func discoverKernelNVMe() ([]HardwareNVMe, error) {
@@ -201,12 +241,12 @@ func discoverKernelNVMeWithPolicy(policy discoveryPolicy) ([]HardwareNVMe, error
 		devPath := filepath.Join(sysClassNVMe, devName)
 
 		// Read Transport and filter out non-PCIe devices (like nvme-of network targets)
-		transport := "pcie" // default
-		if b, err := os.ReadFile(filepath.Join(devPath, "transport")); err == nil {
-			transport = strings.TrimSpace(string(b))
+		transport, err := os.ReadFile(filepath.Join(devPath, "transport"))
+		if err != nil {
+			discoveryErrors = append(discoveryErrors, fmt.Errorf("read transport for %s: %w", devName, err))
+			continue
 		}
-
-		if transport != "pcie" {
+		if strings.TrimSpace(string(transport)) != "pcie" {
 			continue
 		}
 
@@ -243,6 +283,7 @@ func discoverKernelNVMeWithPolicy(policy discoveryPolicy) ([]HardwareNVMe, error
 		}
 		hwDev.PCIAddress = strings.ToLower(filepath.Base(link))
 
+		policy.observed.observe(hwDev)
 		if !policy.permits(hwDev.PCIAddress) {
 			continue
 		}
@@ -368,6 +409,7 @@ type spdkDriverSpecific struct {
 }
 
 type SpdkBdev struct {
+	Claimed        *bool               `json:"claimed"`
 	Name           string              `json:"name"`
 	ProductName    string              `json:"product_name"`
 	BlockSize      int64               `json:"block_size"`
@@ -378,7 +420,11 @@ type SpdkBdev struct {
 
 func discoverSPDKNVMeWithPolicy(policy discoveryPolicy) ([]HardwareNVMe, error) {
 	if err := exec.Command("pidof", "nvmf_tgt").Run(); err != nil {
-		return nil, nil // SPDK not running
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("inspect SPDK process: %w", err)
 	}
 
 	var bdevs []SpdkBdev
@@ -386,14 +432,58 @@ func discoverSPDKNVMeWithPolicy(policy discoveryPolicy) ([]HardwareNVMe, error) 
 		return nil, err
 	}
 
+	if policy.provisioningPCI != "" {
+		if err := inspectSPDKUsers(bdevs, policy.provisioningPCI, plugins.GetLvstoreName); err != nil {
+			return nil, err
+		}
+	}
 	return hardwareFromSPDKBdevs(bdevs, policy)
+}
+
+// A claimed primary must belong to the DISTORT lvol store. DISTORT never
+// uses another namespace. Check the original RPC records before filtering.
+func inspectSPDKUsers(bdevs []SpdkBdev, pci string, storeName func(context.Context, string) (string, error)) error {
+	for _, bdev := range bdevs {
+		if bdev.DriverSpecific == nil || len(bdev.DriverSpecific.NVMe) != 1 {
+			continue
+		}
+		ns := bdev.DriverSpecific.NVMe[0]
+		if !strings.EqualFold(strings.TrimSpace(ns.PCIAddress), pci) {
+			continue
+		}
+		if bdev.Claimed == nil {
+			return fmt.Errorf("unknown SPDK claim state for %s", bdev.Name)
+		}
+		if !*bdev.Claimed {
+			continue
+		}
+		if ns.NSData.ID != primaryNamespaceID {
+			return fmt.Errorf("secondary SPDK namespace %s is in use", bdev.Name)
+		}
+		name, err := storeName(context.Background(), bdev.Name)
+		if err != nil {
+			return fmt.Errorf("inspect claimed bdev %s: %w", bdev.Name, err)
+		}
+		if name != "lvs_"+bdev.Name {
+			return fmt.Errorf("foreign SPDK store %s on %s", name, bdev.Name)
+		}
+	}
+	return nil
 }
 
 func hardwareFromSPDKBdevs(bdevs []SpdkBdev, policy discoveryPolicy) ([]HardwareNVMe, error) {
 	devices := make([]HardwareNVMe, 0, len(bdevs))
 	var discoveryErrors []error
+	// A secondary namespace is part of the controller identity even though
+	// its capacity is never published.
+	controllers := map[string]string{}
+	primary := map[string]bool{}
 	for _, bdev := range bdevs {
 		if bdev.DriverSpecific == nil || len(bdev.DriverSpecific.NVMe) == 0 {
+			continue
+		}
+		if len(bdev.DriverSpecific.NVMe) != 1 {
+			discoveryErrors = append(discoveryErrors, fmt.Errorf("SPDK bdev %s has ambiguous controllers", bdev.Name))
 			continue
 		}
 		namespace := bdev.DriverSpecific.NVMe[0]
@@ -401,9 +491,18 @@ func hardwareFromSPDKBdevs(bdevs []SpdkBdev, policy discoveryPolicy) ([]Hardware
 			discoveryErrors = append(discoveryErrors, fmt.Errorf("SPDK bdev %s is missing its NVMe namespace ID", bdev.Name))
 			continue
 		}
+		address := strings.ToLower(strings.TrimSpace(namespace.PCIAddress))
+		serial := strings.TrimSpace(namespace.CtrlrData.SerialNumber)
+		if previous, ok := controllers[address]; ok && previous != serial {
+			discoveryErrors = append(discoveryErrors, fmt.Errorf("inconsistent SPDK serials on %s", address))
+			continue
+		}
+		controllers[address] = serial
 		if namespace.NSData.ID != primaryNamespaceID {
 			continue
 		}
+		primary[address] = true
+		policy.observed.observe(HardwareNVMe{PCIAddress: address, SerialNumber: serial})
 		capacityBytes, err := checkedCapacityBytes(bdev.Name, bdev.NumBlocks, bdev.BlockSize)
 		if err != nil {
 			discoveryErrors = append(discoveryErrors, err)
@@ -416,14 +515,13 @@ func hardwareFromSPDKBdevs(bdevs []SpdkBdev, policy discoveryPolicy) ([]Hardware
 		}
 
 		hwDev := HardwareNVMe{
-			Name:         bdev.Name,
-			PCIAddress:   namespace.PCIAddress,
-			SerialNumber: strings.TrimSpace(namespace.CtrlrData.SerialNumber),
+			SPDK: true, Name: bdev.Name,
+			PCIAddress:   address,
+			SerialNumber: serial,
 			Model:        strings.TrimSpace(namespace.CtrlrData.ModelNumber),
 			TotalBytes:   capacityBytes,
 			NUMANode:     -1,
 		}
-		hwDev.PCIAddress = strings.ToLower(strings.TrimSpace(hwDev.PCIAddress))
 		if !policy.permits(hwDev.PCIAddress) {
 			continue
 		}
@@ -434,5 +532,11 @@ func hardwareFromSPDKBdevs(bdevs []SpdkBdev, policy discoveryPolicy) ([]Hardware
 		devices = append(devices, hwDev)
 	}
 
+	for address, serial := range controllers {
+		if !primary[address] {
+			policy.observed.observe(HardwareNVMe{PCIAddress: address, SerialNumber: serial})
+			discoveryErrors = append(discoveryErrors, fmt.Errorf("SPDK controller %s lacks namespace 1", address))
+		}
+	}
 	return devices, errors.Join(discoveryErrors...)
 }

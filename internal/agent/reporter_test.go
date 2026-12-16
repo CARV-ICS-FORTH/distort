@@ -114,7 +114,7 @@ func TestReporterRefreshesAndReactivatesRediscoveredHardware(t *testing.T) {
 	}
 	reporter := newReporterTestClient(t, device)
 	reporter.discoverDevices = func() ([]HardwareNVMe, error) {
-		return []HardwareNVMe{{Name: "nvme2", PCIAddress: "0000:03:00.0", SerialNumber: "SERIAL-1", Model: "new-model", TotalBytes: 2 << 30, NUMANode: 1}}, nil
+		return []HardwareNVMe{{Name: "nvme2", PCIAddress: updatedTestPCI, SerialNumber: "SERIAL-1", Model: "new-model", TotalBytes: 2 << 30, NUMANode: 1}}, nil
 	}
 	if _, _, err := reporter.reportDevices(context.Background()); err != nil {
 		t.Fatal(err)
@@ -124,7 +124,7 @@ func TestReporterRefreshesAndReactivatesRediscoveredHardware(t *testing.T) {
 	if err := reporter.Get(context.Background(), types.NamespacedName{Name: device.Name}, &actual); err != nil {
 		t.Fatal(err)
 	}
-	if actual.Spec.PCIAddress != "0000:03:00.0" || actual.Spec.Model != "new-model" || actual.Spec.TotalCapacity.Value() != 2<<30 || actual.Spec.NUMANode != 1 {
+	if actual.Spec.PCIAddress != updatedTestPCI || actual.Spec.Model != "new-model" || actual.Spec.TotalCapacity.Value() != 2<<30 || actual.Spec.NUMANode != 1 {
 		t.Fatalf("hardware metadata was not refreshed: %#v", actual.Spec)
 	}
 	if actual.Status.State != storagev1alpha1.NVMeDeviceStateClaimed || actual.Status.ClaimRef == nil {
@@ -250,7 +250,7 @@ func TestReporterProcessesPartialInventoryAndBlocksPlacementReadiness(t *testing
 	reporter := newReporterTestClient(t, device)
 	reporter.discoverDevices = func() ([]HardwareNVMe, error) {
 		return []HardwareNVMe{{
-			Name: "nvme2", PCIAddress: "0000:03:00.0", SerialNumber: serial,
+			Name: "nvme2", PCIAddress: updatedTestPCI, SerialNumber: serial,
 			Model: "refreshed-model", TotalBytes: 2 << 30,
 		}}, &NVMeDiscoveryError{SPDK: errors.New("temporary SPDK RPC failure")}
 	}
@@ -260,7 +260,7 @@ func TestReporterProcessesPartialInventoryAndBlocksPlacementReadiness(t *testing
 	if err := reporter.Get(context.Background(), types.NamespacedName{Name: deviceName}, &actual); err != nil {
 		t.Fatal(err)
 	}
-	if actual.Spec.Model != "refreshed-model" || actual.Spec.PCIAddress != "0000:03:00.0" {
+	if actual.Spec.Model != "refreshed-model" || actual.Spec.PCIAddress != updatedTestPCI {
 		t.Fatalf("safe partial discovery result was not processed: %#v", actual.Spec)
 	}
 	var node storagev1alpha1.RDMAStorageNode
@@ -278,7 +278,7 @@ func TestReporterProcessesPartialInventoryAndBlocksPlacementReadiness(t *testing
 
 	reporter.discoverDevices = func() ([]HardwareNVMe, error) {
 		return []HardwareNVMe{{
-			Name: "nvme2", PCIAddress: "0000:03:00.0", SerialNumber: serial,
+			Name: "nvme2", PCIAddress: updatedTestPCI, SerialNumber: serial,
 			Model: "refreshed-model", TotalBytes: 2 << 30,
 		}}, nil
 	}
@@ -317,5 +317,57 @@ func TestReporterRejectsIncompleteHardwareMetadata(t *testing.T) {
 	condition := meta.FindStatusCondition(node.Status.Conditions, storagev1alpha1.NVMeInventoryReadyCondition)
 	if condition == nil || condition.Status != metav1.ConditionFalse {
 		t.Fatalf("invalid metadata did not degrade inventory readiness: %#v", condition)
+	}
+}
+
+const updatedTestPCI = "0000:03:00.0"
+
+func TestF29ReporterRejectsAmbiguousHardware(t *testing.T) {
+	for _, test := range []struct{ name, serial, pci string }{
+		{"duplicate serial", "SERIAL", "0000:02:00.0"},
+		{"duplicate PCI", "OTHER", "0000:01:00.0"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := newReporterTestClient(t)
+			r.discoverDevices = func() ([]HardwareNVMe, error) {
+				return []HardwareNVMe{
+					{Name: "nvme0", SerialNumber: "SERIAL", PCIAddress: "0000:01:00.0", TotalBytes: 1 << 30},
+					{Name: "nvme1", SerialNumber: test.serial, PCIAddress: test.pci, TotalBytes: 1 << 30},
+				}, nil
+			}
+			if _, _, err := r.reportDevices(t.Context()); err == nil {
+				t.Fatal("ambiguous device inventory reported healthy")
+			}
+			var devices storagev1alpha1.NVMeDeviceList
+			if err := r.List(t.Context(), &devices); err != nil || len(devices.Items) != 0 {
+				t.Fatalf("ambiguous devices published: %v, %v", devices.Items, err)
+			}
+		})
+	}
+}
+
+func TestF29CollisionDisablesPreviouslyClaimedController(t *testing.T) {
+	serial := "COLLISION"
+	dev := &storagev1alpha1.NVMeDevice{
+		ObjectMeta: metav1.ObjectMeta{Name: reporterDeviceName(t, serial)},
+		Spec:       storagev1alpha1.NVMeDeviceSpec{NodeName: "distort-worker-1", SerialNumber: serial, PCIAddress: testPCI},
+		Status:     storagev1alpha1.NVMeDeviceStatus{State: storagev1alpha1.NVMeDeviceStateClaimed, ClaimRef: &storagev1alpha1.NVMeDeviceClaimReference{UID: "original"}},
+	}
+	r := newReporterTestClient(t, dev)
+	r.discoverDevices = func() ([]HardwareNVMe, error) {
+		return []HardwareNVMe{
+			{Name: "nvme0", SerialNumber: serial, PCIAddress: testPCI, TotalBytes: 1 << 30},
+			{Name: "nvme1", SerialNumber: serial, PCIAddress: updatedTestPCI, TotalBytes: 1 << 30},
+		}, nil
+	}
+	if _, _, err := r.reportDevices(t.Context()); err == nil {
+		t.Fatal("missing collision")
+	}
+	var got storagev1alpha1.NVMeDevice
+	if err := r.Get(t.Context(), types.NamespacedName{Name: dev.Name}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.State != storagev1alpha1.NVMeDeviceStateUnavailable || got.Status.ClaimRef == nil || got.Status.ClaimRef.UID != "original" {
+		t.Fatalf("unsafe collision status: %+v", got.Status)
 	}
 }

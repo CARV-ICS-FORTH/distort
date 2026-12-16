@@ -24,7 +24,7 @@ The two namespaces per controller deliberately exercise multi-namespace
 discovery. DISTORT currently manages only namespace ID 1 under both kernel and
 SPDK backends. After its one-percent backend-metadata reserve and 1 MiB
 allocation alignment, each lab `NVMeDevice` advertises 1012 MiB. Namespace ID 2
-remains untouched and is not available to placement.
+is excluded from placement and shares the same controller driver.
 
 The default low-resource profile gives the master 3 GiB RAM, each worker
 1.25 GiB RAM, two virtual CPUs per VM, and 256 MiB of hugepages per node. The
@@ -216,6 +216,49 @@ make test-e2e E2E_ARGS='-ginkgo.label-filter=F4'
 ```
 
 Because the suite is ordered and some later cases depend on earlier setup, a focused test may need its own fixture before it becomes independently runnable. Use `make test-env-reset` before retrying after an interrupted or failed storage test.
+
+## P0-01 physical safety checks
+
+Run `make test` on Linux first. The controller suite includes an F29 envtest
+with two independent clients racing for one device and a stale release after
+the winner changes. The agent and plugin tests simulate bind failures and
+assert which backend calls ran.
+
+Use only the guarded three-node lab for hardware checks. Deploy the changed
+agent, run the lab smoke checks and verify the disposable serial
+`SN-distort-worker-2` and both virtual namespaces. Leave the boot disk out of
+every fixture. Start without claims, partitions or active consumers.
+
+From the repository root, run `bash vagrant/test-device-guard.sh unused`.
+The wrapper checks the cluster and nodes, then runs a read-only Linux test
+binary inside the deployed worker agent. It exercises the real host-use and
+preflight checks without calling driver setup. Repeat with one fixture at a
+time. Replace `unused` with the case name in the table.
+
+| Case | Fixture on the disposable worker controller | Expected observation |
+|---|---|---|
+| `unused` | Clean controller, kernel driver | Eligible for SPDK setup |
+| `host` | Host-only mount of namespace 1, absent from the agent mount table | Host mount detected |
+| `partition` | Mounted first child partition of namespace 1 | Child mount detected |
+| `secondary` | Mounted namespace 2 | Secondary mount detected |
+| `swap` | Active block swap on the virtual controller | Swap detected |
+| `holder` | Unmounted device-mapper mapping on a namespace or child | Holder detected |
+| `inspection` | Clean controller. Probe injects a failing `lsblk` with the discovery override enabled | Inspection fails and setup stays blocked |
+
+Remove each fixture safely before the next case and verify the unused control
+again. Record the serial, PCI mapping, driver, host mount table, swap, holders,
+sentinel checksums and probe output before and after each run. Keep the
+fixtures quiescent when comparing checksums.
+
+Separately exercise F29 end to end on clean disposable controllers. Provision
+and remount on each backend, restart the agent with an existing volume and
+check that missing RPC inventory blocks writes after a full agent restart.
+Run F17 with only the target process interrupted. Check SPDK RPC
+claim flags, store ownership, original allocation identity and data on recovery.
+With a lab fault injected between preflight and postflight, verify `TerminalDevicePostflightFailed`, no storage
+or export calls and no automatic second bind. Save the partition, device and
+claim UIDs, driver and backend traces with the before/after checksums. The
+read-only probe alone cannot establish these end-to-end results.
 
 ## Manual end-to-end test
 

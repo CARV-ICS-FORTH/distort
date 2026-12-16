@@ -23,6 +23,11 @@ import (
 
 type SPDKBackend struct{}
 
+// ErrBindingUncertain means the operation may have changed the driver or
+// attached a controller. Require inspection before attempting another bind.
+var ErrBindingUncertain = errors.New("SPDK controller transition uncertain")
+
+var spdkSetupExecutable = "/opt/spdk/scripts/setup.sh"
 var deviceSetupMu sync.Mutex
 var spdkStartMu sync.Mutex
 var spdkTransportMu sync.Mutex
@@ -248,47 +253,50 @@ func spdkIobufPoolArgs() ([]string, bool, error) {
 	return []string{"--small-pool-count", small, "--large-pool-count", large}, true, nil
 }
 
-func (s *SPDKBackend) SetupDevice(ctx context.Context, pciAddress string, deviceName string, options map[string]string) error {
+func (s *SPDKBackend) SetupDevice(ctx context.Context, binding DeviceBinding, options map[string]string) error {
 	if err := storageoptions.Validate(s.Name(), options); err != nil {
 		return err
 	}
-	coreMask := options["spdk-core-mask"]
-	if err := EnsureSPDKRunning(ctx, coreMask); err != nil {
+	if binding.Recheck == nil {
+		return fmt.Errorf("SPDK setup requires a verified controller")
+	}
+	if err := EnsureSPDKRunning(ctx, options[storageoptions.SPDKCoreMaskOption]); err != nil {
 		return err
 	}
-
-	// Verify if already attached to avoid re-attaching
-	attached, err := isNVMeControllerAttached(ctx, deviceName)
-	if err == nil && attached {
-		return nil
-	}
-
-	// setup.sh changes host-wide PCI driver state. Serialize it with reset and
-	// retry because udev/sysfs may briefly report the device while its driver is
-	// still transitioning.
 	deviceSetupMu.Lock()
 	defer deviceSetupMu.Unlock()
-
-	attached, err = isNVMeControllerAttached(ctx, deviceName)
-	if err == nil && attached {
-		return nil
+	attached, err := isNVMeControllerAttached(ctx, binding.Name)
+	if err != nil {
+		return fmt.Errorf("inspect SPDK attachment: %w", err)
 	}
-
-	klog.InfoS("Binding device to SPDK user-space driver", "device", deviceName, "pciAddress", pciAddress)
-	_ = exec.CommandContext(ctx, "modprobe", "uio_pci_generic").Run()
-	if err := runSPDKSetup(ctx, pciAddress); err != nil {
+	if attached && !binding.Userspace {
+		return fmt.Errorf("SPDK controller %q conflicts with kernel inventory", binding.Name)
+	}
+	if err := binding.Recheck(); err != nil {
 		return err
 	}
-
-	klog.InfoS("Attaching physical NVMe controller to SPDK", "device", deviceName, "pciAddress", pciAddress)
-	if err := CallSPDKRPCContext(ctx, "bdev_nvme_attach_controller", nil, "-b", deviceName, "-t", "PCIe", "-a", pciAddress); err != nil {
-		// An earlier timed-out RPC may have completed on the server.
-		if attached, checkErr := isNVMeControllerAttached(ctx, deviceName); checkErr == nil && attached {
-			return nil
-		}
-		return fmt.Errorf("failed to attach NVMe %s to SPDK: %w", pciAddress, err)
+	if attached {
+		return nil
 	}
-
+	if !binding.Userspace {
+		klog.InfoS("Binding verified NVMe controller to SPDK", "device", binding.Name, "pciAddress", binding.PCIAddress)
+		cmd := exec.CommandContext(ctx, spdkSetupExecutable)
+		for _, env := range cmd.Environ() {
+			if !strings.HasPrefix(env, "FORCE=") && !strings.HasPrefix(env, "PCI_ALLOWED=") {
+				cmd.Env = append(cmd.Env, env)
+			}
+		}
+		cmd.Env = append(cmd.Env, "PCI_ALLOWED="+binding.PCIAddress)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("%w: bind PCI %s to SPDK: %w, output: %s", ErrBindingUncertain, binding.PCIAddress, err, out)
+		}
+	}
+	// After a target restart an already userspace-bound controller only
+	// needs reattachment. Never issue setup.sh in that case.
+	klog.InfoS("Attaching NVMe controller to SPDK", "device", binding.Name, "pciAddress", binding.PCIAddress)
+	if err := CallSPDKRPCContext(ctx, "bdev_nvme_attach_controller", nil, "-b", binding.Name, "-t", "PCIe", "-a", binding.PCIAddress); err != nil {
+		return fmt.Errorf("%w: attach NVMe %s to SPDK: %w", ErrBindingUncertain, binding.PCIAddress, err)
+	}
 	return nil
 }
 
@@ -305,33 +313,6 @@ func isNVMeControllerAttached(ctx context.Context, deviceName string) (bool, err
 		}
 	}
 	return false, nil
-}
-
-func runSPDKSetup(ctx context.Context, pciAddress string) error {
-	var lastErr error
-	var lastOutput string
-	for attempt := 1; attempt <= 5; attempt++ {
-		cmd := exec.CommandContext(ctx, "/opt/spdk/scripts/setup.sh")
-		cmd.Env = append(cmd.Environ(), "FORCE=1", "PCI_ALLOWED="+pciAddress)
-		out, err := cmd.CombinedOutput()
-		if err == nil {
-			return nil
-		}
-		if ctx.Err() != nil {
-			return fmt.Errorf("spdk_setup.sh interrupted: %w", ctx.Err())
-		}
-
-		lastErr = err
-		lastOutput = strings.TrimSpace(string(out))
-		klog.ErrorS(err, "SPDK device setup attempt failed", "attempt", attempt, "maxAttempts", 5, "pciAddress", pciAddress, "output", lastOutput)
-
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("spdk_setup.sh interrupted: %w", ctx.Err())
-		case <-time.After(time.Duration(attempt) * time.Second):
-		}
-	}
-	return fmt.Errorf("spdk_setup.sh failed after 5 attempts: %v, output: %s", lastErr, lastOutput)
 }
 
 func EnsureNVMeTransport(ctx context.Context) error {
@@ -628,20 +609,6 @@ func (s *SPDKBackend) UnexportVolume(ctx context.Context, nqn string) error {
 			return fmt.Errorf("failed to delete SPDK subsystem %s: %w", nqn, deleteErr)
 		}
 		return fmt.Errorf("SPDK subsystem %s still exists after deletion", nqn)
-	}
-	return nil
-}
-
-// ResetSPDKDevice unbinds the SPDK driver from the PCI device and binds it back to the kernel.
-func ResetSPDKDevice(ctx context.Context, pciAddress string) error {
-	deviceSetupMu.Lock()
-	defer deviceSetupMu.Unlock()
-
-	klog.InfoS("Resetting device to kernel NVMe driver", "pciAddress", pciAddress)
-	setupCmd := exec.CommandContext(ctx, "/opt/spdk/scripts/setup.sh", "reset")
-	setupCmd.Env = append(setupCmd.Environ(), "FORCE=1", "PCI_ALLOWED="+pciAddress)
-	if out, err := setupCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("spdk_setup.sh reset failed: %v, output: %s", err, string(out))
 	}
 	return nil
 }

@@ -75,8 +75,9 @@ func main() {
 	}
 
 	if err = (&agent.PartitionManager{
-		Client:   mgr.GetClient(),
-		NodeName: nodeName,
+		APIReader: mgr.GetAPIReader(),
+		Client:    mgr.GetClient(),
+		NodeName:  nodeName,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Unable to create controller", "controller", "PartitionManager")
 		os.Exit(1)

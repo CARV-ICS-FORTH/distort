@@ -115,7 +115,33 @@ The agent accepts two optional environment variables containing exact, comma-sep
 
 For example, `0000:04:00.0,0000:05:00.0` selects two exact addresses. Substring and partial-address matches are deliberately rejected. These variables are not currently first-class Helm values, so installations that need them must add the environment entries to the agent workload through their deployment customization. Confirm the PCI addresses and mounted-device state before enabling an agent; assigning an OS or otherwise in-use controller to SPDK can make the host unavailable or destroy data.
 
-Malformed list entries stop discovery instead of broadening the selection. DISTORT also excludes a controller whenever mounted-state inspection cannot be completed. `NVME_ALLOW_UNSAFE_MOUNT_INSPECTION=true` bypasses only that inspection failure and should be reserved for a controlled recovery environment after an administrator has independently verified that the device is unused.
+### Dedicate the entire controller
+
+Only offer **empty, dedicated controllers** to DISTORT. Placement uses namespace
+ID 1. Binding a PCI function to SPDK affects every namespace, including those
+that contribute no capacity. Keep boot disks, foreign filesystems, swap, RAID,
+device-mapper volumes and other consumers off the whole controller. Keep
+automounters and other storage managers away from it throughout provisioning.
+An idle disk can still contain valuable data. Verify the serial and PCI slot
+independently before claiming it.
+
+Malformed PCI lists stop discovery. `NVME_ALLOW_UNSAFE_MOUNT_INSPECTION=true`
+applies only to discovery. Provisioning always requires successful inspection.
+Keep the chart's `hostPID`, privileged agent and host `/sys` and `/dev` mounts.
+The agent checks host PID 1 and agent mount tables, swap, block holders, child
+partitions and kernel targets. It refuses to reset a userspace device for
+kernel provisioning.
+
+For `RetryableDevicePreflightFailed`, read the partition's `ProvisioningReady`
+message and correct the inventory, policy or usage conflict. For
+`TerminalDevicePostflightFailed`, stop new work on the controller. Preserve the
+claim, partition and finalizers. Capture their UIDs, the PCI driver, namespace
+mapping, SPDK RPC inventory and agent logs before investigating the failed
+transition. Verify the existing data and ownership before any manual recovery.
+A blind driver reset or retry can affect every namespace. Quarantine also
+holds the cleanup finalizer. If both agent and SPDK restart with no live RPC
+inventory, verify the original binding independently. A stored PCI address
+alone cannot authorize reattachment.
 
 ### RDMA readiness
 
@@ -152,7 +178,12 @@ address.
 
 To make a discovered physical device available for partitioning and pod allocation, an administrator must **claim** it. 
 
-Claims are declared using the **`NVMeDeviceClaim`** resource, targeting the exact hardware **`serialNumber`** of the discovered device. This guarantees that if a drive is moved to a different PCIe slot or worker node, the system preserves the allocation mapping.
+Copy the exact, **case-sensitive** `NVMeDevice.spec.serialNumber` into the
+`NVMeDeviceClaim`. Duplicate identities block provisioning. Existing device
+object names stay unchanged. Before upgrading, check older claims for case
+differences. A mismatch can leave a claim inactive. The claim serial is
+immutable, so review dependent volumes and plan a safe migration before
+replacing any claim. A new claim has a different UID.
 
 Create an `nvme-claim.yaml` file:
 

@@ -19,8 +19,6 @@ import (
 
 type KernelBackend struct{}
 
-var resetSPDKDevice = ResetSPDKDevice
-
 func init() {
 	RegisterTargetBackend(&KernelBackend{})
 }
@@ -29,15 +27,16 @@ func (k *KernelBackend) Name() string {
 	return "kernel"
 }
 
-func (k *KernelBackend) SetupDevice(ctx context.Context, pciAddress string, deviceName string, options map[string]string) error {
+func (k *KernelBackend) SetupDevice(_ context.Context, binding DeviceBinding, options map[string]string) error {
 	if err := storageoptions.Validate(k.Name(), options); err != nil {
 		return err
 	}
-	klog.InfoS("Ensuring device is bound to kernel NVMe driver", "device", deviceName, "pciAddress", pciAddress)
-	if err := resetSPDKDevice(ctx, pciAddress); err != nil {
-		return fmt.Errorf("bind device %s to kernel NVMe driver: %w", deviceName, err)
+	// A kernel allocation already has a verified nvme driver. Never reset
+	// a userspace controller to discover its serial or change backends.
+	if binding.Userspace || binding.Recheck == nil {
+		return fmt.Errorf("kernel setup requires a verified kernel NVMe controller")
 	}
-	return nil
+	return binding.Recheck()
 }
 
 var nvmetPath = "/sys/kernel/config/nvmet"

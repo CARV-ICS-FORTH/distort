@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -98,6 +99,69 @@ var _ = Describe("NVMeDeviceClaim lifecycle", func() {
 		r := &NVMeDeviceClaimReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
 		return r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: namespace}})
 	}
+
+	It("serializes competing claims and rejects stale releases", Label("F29"), func() {
+		createDevice("f29-device", "F29", "node-a", storagev1alpha1.NVMeDeviceStateAvailable)
+		names := []string{"f29-a", "f29-b"}
+		arrived := make(chan struct{}, 2)
+		resume := make(chan struct{})
+		results := make(chan error, 2)
+		for _, name := range names {
+			createClaim(name, "F29")
+			cli, err := client.New(cfg, client.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			r := &NVMeDeviceClaimReconciler{Client: cli, APIReader: claimListBarrier{Reader: cli, arrived: arrived, resume: resume}}
+			go func() {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Namespace: namespace, Name: name}})
+				results <- err
+			}()
+		}
+		func() {
+			defer close(resume)
+			for range names {
+				Eventually(arrived, 5*time.Second).Should(Receive())
+			}
+		}()
+		var conflicts int
+		for range names {
+			var err error
+			Eventually(results, 5*time.Second).Should(Receive(&err))
+			if errors.IsConflict(err) {
+				conflicts++
+			} else {
+				Expect(err).NotTo(HaveOccurred())
+			}
+		}
+		Expect(conflicts).To(Equal(1))
+		var stale storagev1alpha1.NVMeDevice
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "f29-device"}, &stale)).To(Succeed())
+		Expect(stale.Status.ClaimRef).NotTo(BeNil())
+		var owner storagev1alpha1.NVMeDeviceClaim
+		var other string
+		for _, name := range names {
+			_, err := reconcileClaim(name)
+			Expect(err).NotTo(HaveOccurred())
+			var c storagev1alpha1.NVMeDeviceClaim
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &c)).To(Succeed())
+			Expect(c.Status.Active).To(Equal(c.UID == stale.Status.ClaimRef.UID))
+			if c.Status.Active {
+				owner = c
+			} else {
+				other = name
+			}
+		}
+		Expect(k8sClient.Delete(ctx, &owner)).To(Succeed())
+		_, err := reconcileClaim(owner.Name)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = reconcileClaim(other)
+		Expect(err).NotTo(HaveOccurred())
+		r := NVMeDeviceClaimReconciler{Client: k8sClient}
+		Expect(errors.IsConflict(r.releaseDevice(ctx, &owner, &stale))).To(BeTrue())
+		var current storagev1alpha1.NVMeDevice
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&stale), &current)).To(Succeed())
+		Expect(current.Status.ClaimRef).NotTo(BeNil())
+		Expect(current.Status.ClaimRef.Name).To(Equal(other))
+	})
 
 	It("adds a finalizer and binds an available matching device", func() {
 		createDevice("claim-device", "claim-serial", "node-a", storagev1alpha1.NVMeDeviceStateAvailable)
@@ -347,3 +411,21 @@ var _ = Describe("NVMeDeviceClaim lifecycle", func() {
 		Expect(claim.Finalizers).To(ContainElement(claimFinalizer))
 	})
 })
+
+// Both clients must see the same available resource version before either writes.
+type claimListBarrier struct {
+	client.Reader
+	arrived chan<- struct{}
+	resume  <-chan struct{}
+}
+
+func (b claimListBarrier) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if err := b.Reader.List(ctx, list, opts...); err != nil {
+		return err
+	}
+	if _, ok := list.(*storagev1alpha1.NVMeDeviceList); ok {
+		b.arrived <- struct{}{}
+		<-b.resume
+	}
+	return nil
+}

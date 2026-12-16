@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -107,7 +106,7 @@ func liveClaimOwnsDevice(
 	}
 	return claim.UID == ref.UID && claim.DeletionTimestamp.IsZero() && claim.Status.Active &&
 		claim.Status.MatchedDevice == device.Name && claim.Status.NodeName == device.Spec.NodeName &&
-		strings.EqualFold(claim.Spec.SerialNumber, device.Spec.SerialNumber), nil
+		claim.Spec.SerialNumber == device.Spec.SerialNumber, nil
 }
 
 func availableCapacity(device *storagev1alpha1.NVMeDevice, partitions []storagev1alpha1.NVMePartition) (int64, error) {

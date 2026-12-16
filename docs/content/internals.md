@@ -495,8 +495,8 @@ Important status fields:
 - active backend, such as `spdk` or `kernel`.
 
 DISTORT currently manages namespace ID 1 under both kernel and SPDK backends.
-Other namespaces on the same controller are left untouched and are not
-advertised for placement. The exact serial number is the stable identity used
+All namespaces share the PCI driver. Reserve the entire controller even though
+only the first namespace contributes capacity. The case-sensitive serial number is the stable identity used
 to match claims and partitions. The Linux name, such as `nvme0`, is not stable
 across boots or device changes. An `NVMeDevice` object's Kubernetes name
 combines a readable, bounded node prefix with a SHA-256-derived suffix over the
@@ -688,7 +688,7 @@ It uses `lsblk` to skip controllers with mounted namespaces and supports:
 
 #### SPDK-bound devices
 
-Once a controller is detached from the kernel and owned by a user-space driver, it is no longer represented in the same way through the kernel NVMe subsystem. The agent therefore also queries SPDK JSON-RPC and merges results by serial number.
+Once a controller is detached from the kernel and owned by a user-space driver, it is no longer represented in the same way through the kernel NVMe subsystem. The agent therefore also queries SPDK JSON-RPC. A duplicate serial or PCI address across controller records degrades inventory and excludes the ambiguous records.
 
 SPDK discovery also requires an explicit namespace ID and selects only namespace
 ID 1. This matches kernel provisioning, keeps identity and capacity stable
@@ -735,19 +735,13 @@ The `PartitionManager` is a node-local reconciler for `NVMePartition`.
 
 Every agent watches all partitions but immediately ignores those whose `spec.nodeName` does not match its own node. For a matching partition, it:
 
-1. resolves the target backend plugin;
-2. resolves the volume manager plugin;
-3. installs a cleanup finalizer;
-4. fetches the parent `NVMeDevice`;
-5. verifies that the requested backend does not conflict with the device's active backend;
-6. prepares the physical device for the backend;
-7. records the device's active backend;
-8. discovers the device again;
-9. prepares the storage layout;
-10. creates or finds the requested volume;
-11. obtains the node portal IP;
-12. exports the volume;
-13. updates partition status to `Exported`.
+1. Serializes work by exact controller serial and resolves the plugins.
+2. Reads the partition, claim and device directly from the API, verifies placement and ownership, and persists the cleanup finalizer.
+3. For provisioning, locks the PCI slot and checks for conflicting assignments. The device guard in `internal/agent/device_guard.go` verifies PCI policy, driver, serial, namespace 1 capacity and controller use.
+4. Repeats preflight just before driver setup. Kernel setup requires an existing kernel binding. After a target crash, SPDK can reattach an existing userspace allocation if the same agent previously verified the device and the sysfs driver link and owner are unchanged. Reattachment requires live RPC verification before storage setup.
+5. Checks the resulting binding against live sysfs or SPDK RPC inventory. An uncertain driver transition or failed postflight stops storage writes and quarantines the operation.
+6. Records the backend with a resource-version check. Rechecks the device before storage setup, volume creation and export. Persists the allocation identity before exporting it.
+7. Records the export endpoint and updates partition status to `Exported`.
 
 Deletion runs the inverse operations before removing the finalizer.
 

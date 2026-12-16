@@ -21,13 +21,21 @@ func IsExportObservationError(err error) bool {
 	return errors.As(err, &observationErr)
 }
 
+// DeviceBinding is valid only for the current reconciliation. Recheck must
+// succeed immediately before a driver transition, including after SPDK startup.
+type DeviceBinding struct {
+	PCIAddress, Name string
+	Userspace        bool
+	Recheck          func() error
+}
+
 // TargetBackend defines the interface that all target export plugins must implement.
 type TargetBackend interface {
 	// Name returns the identifier of the backend (e.g., "spdk", "kernel")
 	Name() string
 
 	// SetupDevice prepares the physical device for this backend (e.g. unbinding/binding drivers)
-	SetupDevice(ctx context.Context, pciAddress string, deviceName string, options map[string]string) error
+	SetupDevice(ctx context.Context, binding DeviceBinding, options map[string]string) error
 
 	// ExportVolume exports a block device or volume as an NVMe-oF target.
 	// Returns the exported subsystem NQN and an error.
