@@ -362,6 +362,10 @@ type fakePartedDisk struct {
 func installFakePartedDisk(t *testing.T) *fakePartedDisk {
 	t.Helper()
 	disk := &fakePartedDisk{devicePath: "/dev/nvme-testn1", size: 1024 * 1024 * 1024}
+	oldGUID, oldExtent := probeGUID, checkKernelExtent
+	probeGUID = func(_ context.Context, path, tag string) (string, error) { return tag + "-" + filepath.Base(path), nil }
+	checkKernelExtent = func(string, int64, int64) error { return nil }
+	t.Cleanup(func() { probeGUID, checkKernelExtent = oldGUID, oldExtent })
 	oldParted := executeParted
 	oldWipefs := executeWipefs
 	oldStat := partitionPathStat
@@ -1035,12 +1039,13 @@ func TestSPDKLvolPersistsAndDeletesExactCreatedIdentity(t *testing.T) {
 	deleted := filepath.Join(t.TempDir(), "deleted-uuid")
 	rpcBody := fmt.Sprintf(`
 case "$1" in
+  bdev_wait_for_examine) exit 0 ;;
   bdev_lvol_get_lvstores) printf '[{"uuid":"store-uuid","name":"lvs_base-n1","base_bdev":"base-n1"}]\n' ;;
   bdev_get_bdevs)
     if [ -f %q ]; then
-      printf '[{"name":"lvol-uuid","uuid":"lvol-uuid","aliases":["lvs_base-n1/volume-id"],"block_size":4096,"num_blocks":16384,"driver_specific":{"lvol":{"lvol_store_uuid":"store-uuid"}}}]\n'
+      printf '[{"name":"base-n1","claimed":true},{"name":"lvol-uuid","uuid":"lvol-uuid","aliases":["lvs_base-n1/volume-id"],"block_size":4096,"num_blocks":16384,"driver_specific":{"lvol":{"lvol_store_uuid":"store-uuid"}}}]\n'
     else
-      printf '[]\n'
+      printf '[{"name":"base-n1","claimed":true}]\n'
     fi ;;
   bdev_lvol_create) touch %q; printf 'lvol-uuid\n' ;;
   bdev_lvol_delete) printf '%%s' "$2" > %q; rm -f %q; printf 'true\n' ;;
@@ -1141,7 +1146,7 @@ func TestSPDKLvolRetryRequiresExactBackendCapacity(t *testing.T) {
 	rpcBody := `
 case "$1" in
   bdev_lvol_get_lvstores) printf '[{"uuid":"store-uuid","name":"store","base_bdev":"base-n1"}]\n' ;;
-  bdev_get_bdevs) printf '[{"name":"lvol-uuid","uuid":"lvol-uuid","aliases":["store/volume-id"],"block_size":4096,"num_blocks":16384}]\n' ;;
+  bdev_get_bdevs) printf '[{"name":"lvol-uuid","uuid":"lvol-uuid","aliases":["store/volume-id"],"block_size":4096,"num_blocks":16384,"driver_specific":{"lvol":{"lvol_store_uuid":"store-uuid"}}}]\n' ;;
   bdev_lvol_create) printf 'unsafe create called\n' >&2; exit 99 ;;
   *) printf 'unexpected method %s\n' "$1" >&2; exit 8 ;;
 esac`

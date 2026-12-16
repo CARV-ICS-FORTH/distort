@@ -6,6 +6,7 @@ package e2e
 import (
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -370,10 +371,19 @@ spec:
 				_, err = utils.Run(cmd)
 				Expect(err).NotTo(HaveOccurred())
 
+				var recovery recoveryFixture
+				if os.Getenv("DISTORT_F27") == "1" {
+					recovery = recordRecoveryFixture(cfg.backend, cfg.targetNode, cfg.consumerNode)
+				}
+
 				By("Recreating the consumer Pod")
 				cmd = exec.Command("kubectl", "delete", "pod", "e2e-distort-pod", "--wait=true", "--timeout=120s")
 				_, err = utils.Run(cmd)
 				Expect(err).NotTo(HaveOccurred())
+
+				if recovery.pv != "" {
+					recovery.interruptExport()
+				}
 
 				cmd = exec.Command("sh", "-c", fmt.Sprintf("echo '%s' | kubectl apply -f -", podYaml))
 				_, err = utils.Run(cmd)
@@ -391,6 +401,9 @@ spec:
 				out, err := utils.Run(cmd)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(out).To(ContainSubstring("distort-rocks"))
+				if recovery.pv != "" {
+					recovery.verifyRecovery()
+				}
 
 				By("Cleaning up")
 				exec.Command("kubectl", "delete", "pod", "e2e-distort-pod", "--wait=true", "--timeout=120s").Run()

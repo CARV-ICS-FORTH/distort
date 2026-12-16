@@ -745,7 +745,38 @@ Every agent watches all partitions but immediately ignores those whose `spec.nod
 
 Deletion runs the inverse operations before removing the finalizer.
 
-### 6.4 Plugin interfaces
+### 6.4 Allocation and recovery
+
+The agent records `status.allocationPhase` separately from the partition's
+serving state. A failed operation retains its last durable phase and storage
+identifiers. The CRD rejects backward phase transitions. The agent checks the
+API response and uses resource-version preconditions on status writes.
+
+| Phase | Durable evidence | Behavior after restart |
+|---|---|---|
+| `Planned` | Fresh request, UID-derived external ID and CSI handle | Verify active ownership and inspect the shared disk or store. Prepare it only if absent and safe. |
+| `Preparing` | Shared storage setup may have started | Inspect for a completed GPT or store. Never repeat a wipe, disk label or store creation on an uncertain result. |
+| `Creating` | Child was absent. Its parent, name and kernel extent or SPDK store identity were recorded before creation. | Inspect for the exact result. Missing or conflicting evidence blocks another create. |
+| `Verified` | Complete allocation identity and actual rounded capacity | Verify the same allocation again before publication. |
+| `Publishing` | The allocation may have been exposed, even if the last export response was lost | Restore only a verified export. Never initialize or allocate replacement storage. |
+
+Before reusing free space the agent verifies the other recorded allocations
+on the device. Missing partitions can leave their reserved space looking free.
+An existing shared layout allows a direct transition from `Planned` to
+`Creating`. A successful inspection of fully identified legacy storage goes
+directly to `Publishing`. An external name or old block path alone cannot
+authorize recovery. A kernel name change is accepted only when the GPT disk
+and partition GUIDs, label, inclusive extent and capacity still match.
+SPDK inspection waits for metadata examination and checks the base namespace,
+store name and UUID, child alias, lvol UUID, owning store and capacity.
+
+The agent also performs read-only verification before granting host access
+to a healthy export. Missing storage or incomplete inspection keeps the
+allocation reserved. An interrupted create with unknown outcome retains its
+cleanup finalizer for review. These safeguards do not clear reused extents.
+The separate P0-03 isolation work remains outstanding.
+
+### 6.5 Plugin interfaces
 
 File: `internal/agent/plugins/interface.go`
 
@@ -759,9 +790,10 @@ A `TargetBackend` controls how a block device is exported:
 
 A `VolumeManager` controls how capacity is carved:
 
-- initialize storage layout;
-- create a volume;
-- delete a volume.
+- inspect storage and verify an existing allocation without writing to it
+- initialize a new storage layout when authorized
+- create a volume
+- delete the verified allocation
 
 Current implementations include:
 
@@ -826,10 +858,10 @@ DISTORT uses deterministic names:
 
 ```text
 lvstore: lvs_<device-name>
-lvol alias: <lvstore>/<partition-name>
+lvol alias: <lvstore>/<external-ID>
 ```
 
-The code queries existing lvstores and bdev aliases before creation. This is what allows reconciliation after a status update failure or agent restart without deliberately creating a second lvol with the same logical identity.
+The agent checks the recorded store and lvol UUIDs against live RPC inventory. An alias alone cannot identify the original volume after a restart.
 
 The lvol's allocation metadata is associated with storage managed by SPDK, while NVMe-oF transports, subsystems, and listeners are runtime target configuration. A restart may therefore require rediscovering the former and rebuilding the latter.
 
@@ -877,7 +909,7 @@ The following is the current end-to-end sequence for dynamic provisioning.
 5. manager partition reconciler assigns claimed NVMeDevice and node
 6. node's PartitionManager observes assignment
 7. agent prepares physical controller
-8. agent creates/discovers lvol or partition
+8. agent records intent, verifies the allocation and marks possible exposure
 9. agent creates NVMe-oF export
 10. agent writes NQN and portal into NVMePartition status
 11. CSI CreateVolume returns volume metadata

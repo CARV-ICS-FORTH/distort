@@ -52,15 +52,18 @@ type TargetBackend interface {
 
 // ExportHealthChecker verifies the complete persisted export identity. Backends
 // implementing it may also restore their supervised target process before the
-// check; a failed check causes idempotent reprovisioning.
+// check. A missing export requires storage verification before repair.
 type ExportHealthChecker interface {
 	CheckExport(ctx context.Context, nqn, blockPath, portalIP string, portalPort int, options map[string]string) error
 }
 
 // VolumeIdentity contains the stable backend identifiers needed to address one
-// carved volume exactly. Managers that do not expose structured identities only
-// need to set BackendVolumeID.
+// carved volume exactly. A kernel block path alone is not a stable identity.
 type VolumeIdentity struct {
+	DiskUUID        string
+	PartitionUUID   string
+	StartBytes      int64
+	EndBytes        int64
 	BackendVolumeID string
 	CapacityBytes   int64
 	BaseBdev        string
@@ -70,10 +73,19 @@ type VolumeIdentity struct {
 	VolumeUUID      string
 }
 
+var (
+	ErrStorageAbsent = errors.New("storage container is absent")
+	ErrVolumeAbsent  = errors.New("volume is absent")
+)
+
 // VolumeManager defines the interface that all volume carving/management plugins must implement.
 type VolumeManager interface {
 	// Name returns the identifier of the volume manager (e.g., "partition", "lvm")
 	Name() string
+
+	// InspectVolume is read-only. ErrVolumeAbsent includes the observed parent
+	// identity and planned extent. All other inspection errors block creation.
+	InspectVolume(ctx context.Context, devicePath, deviceName, volumeName string, sizeBytes int64) (VolumeIdentity, error)
 
 	// SetupStorage prepares the physical device for carving (e.g., creating lvstore or LVM VG)
 	SetupStorage(ctx context.Context, devicePath string, deviceName string) error

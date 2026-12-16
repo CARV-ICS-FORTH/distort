@@ -255,6 +255,11 @@ func (p *PartitionManager) prepareController(ctx context.Context, part *storagev
 	if err != nil {
 		return HardwareNVMe{}, "DevicePreflightFailed", err
 	}
+	// Recovery must never rebind a kernel controller to SPDK. Reopening an
+	// unchanged, previously verified userspace function is still permitted.
+	if part.Status.AllocationPhase != allocationPlanned && backend == spdkTargetBackend && !before.SPDK {
+		return HardwareNVMe{}, "DevicePreflightFailed", fmt.Errorf("refusing a driver transition during recovery")
+	}
 	binding := plugins.DeviceBinding{Name: device.Name, PCIAddress: device.Spec.PCIAddress, Userspace: before.SPDK, Recheck: func() error {
 		now, err := p.checkController(ctx, part, device, backend, false)
 		if err != nil {

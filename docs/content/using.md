@@ -211,6 +211,31 @@ kubectl get nvmedeviceclaims
 
 ---
 
+## Upgrading allocation recovery
+
+Install the updated `NVMePartition` CRD before starting the new agent.
+The CRD is included in both `config/crd/bases` and the chart's `crds`
+directory. Verify that the installed status schema includes
+`allocationPhase`, `kernelDiskUUID`, `kernelPartitionUUID`, `kernelStartBytes`
+and `kernelEndBytes`. Keep old agents stopped during migration. An old agent
+does not enforce the allocation phases. A rollback to old agent binaries
+can reintroduce replacement allocation during recovery.
+
+Before upgrading, inventory existing volumes and save their Kubernetes UIDs,
+owner references, backend identifiers, actual sizes and independent data
+checksums. Older kernel volumes normally lack the GPT GUIDs and extent
+records. Plan a maintenance window for independent verification. Legacy
+SPDK volumes can be verified automatically only with matching IDs, store
+metadata, owner and capacity. Ambiguous volumes need operator review and
+may be unable to remount or complete deletion.
+
+For `RetryableStorageUnverified`, inspect `status.conditions` and
+`status.allocationPhase`. Restore visibility of the original media and
+verify the recorded identities. If setup or creation was interrupted and
+there is no conclusive result, preserve the reservation and finalizer.
+Do not reset the phase, remove identifiers, create replacement storage
+or force-remove the finalizer. See the [recovery decision table](/internals/#64-allocation-and-recovery).
+
 ## Dynamic Storage Provisioning
 
 Once hardware claims are active, developers can request volume allocations using standard Kubernetes StorageClasses and PVCs.

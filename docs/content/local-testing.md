@@ -260,6 +260,54 @@ or export calls and no automatic second bind. Save the partition, device and
 claim UIDs, driver and backend traces with the before/after checksums. The
 read-only probe alone cannot establish these end-to-end results.
 
+## P0-02 allocation recovery checks
+
+Run the standard host suite on amd64 Linux, including the CSI tests. Run
+the F27 cases separately when diagnosing a failure.
+
+```bash
+make test
+go test -count=1 -race -run F27 ./internal/agent/...
+go test -count=1 ./internal/controller -run TestControllers -ginkgo.label-filter=F27
+```
+
+Use the guarded three-node lab exclusively for the hardware cases. Deploy
+the updated CRDs and agent from the same revision. Verify the lab endpoint,
+nodes, disposable serials, kernel tools and SPDK version before the run.
+The following command resets the disposable lab and runs its normal suite
+with extra F27 steps in both CSI persistence cases.
+
+```bash
+DISTORT_F27=1 make test-env-all
+```
+
+For each backend the test syncs a 4 MiB random file, records its SHA-256,
+filesystem UUID and allocation status, then deletes the consumer Pod. After
+detach it disables the kernel target namespace or removes the SPDK runtime
+subsystem. It waits for repair, remounts the volume and compares the original
+UID, allocation fields, filesystem UUID and checksum. Save the F27 log lines
+and backend traces. Re-run F4 and F5 on clean fixtures and focus F17 separately
+for target-process recovery.
+
+```bash
+make test-e2e E2E_ARGS='-ginkgo.label-filter=F4'
+make test-e2e E2E_ARGS='-ginkgo.label-filter=F5'
+make test-e2e E2E_ARGS='-ginkgo.label-filter=F17'
+```
+
+**Additional fault testing requires a separate disposable fixture.** Keep
+the original virtual media intact. After syncing and detaching a consumer,
+make only its backing media unavailable, or inject a read failure. Confirm
+that new access is refused and no wipe, label, store creation, volume
+creation or replacement export occurs. Restore the original media and verify
+the original filesystem UUID, backend IDs and checksums. Repeat with a
+renumbered Linux controller, delayed SPDK metadata examination, an interrupted
+create and an interrupted status write. Verify that direct `blkid` probes
+return the GPT disk and partition UUIDs for blank and formatted partitions,
+and that the pinned SPDK RPCs report the store UUID and lvol ownership.
+Capture the commands, API conditions, backend calls and data hashes for
+each case. The automated runtime interruption does not remove any media.
+
 ## Manual end-to-end test
 
 This exercise claims a discovered device, dynamically provisions a volume, writes data, recreates the consumer Pod, and verifies persistence. It uses the kernel target backend; replace `kernel` with `spdk` only after resetting the lab because a physical controller cannot safely switch backends while allocations exist.

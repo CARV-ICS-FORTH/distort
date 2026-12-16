@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -25,6 +26,7 @@ type spdkLvolDetails struct {
 }
 
 type spdkBdev struct {
+	Claimed        *bool    `json:"claimed"`
 	Name           string   `json:"name"`
 	UUID           string   `json:"uuid"`
 	Aliases        []string `json:"aliases"`
@@ -167,6 +169,9 @@ func (s *SPDKLvolManager) CreateVolume(ctx context.Context, devicePath string, d
 	}
 	existing, err := findCreatedLvol(bdevs, alias, "")
 	if err == nil {
+		if existing.UUID == "" || existing.DriverSpecific.Lvol == nil || existing.DriverSpecific.Lvol.LvolStoreUUID != store.UUID {
+			return VolumeIdentity{}, fmt.Errorf("unverified existing SPDK lvol %q", alias)
+		}
 		actualBytes, capacityErr := spdkBdevCapacity(existing)
 		if capacityErr != nil {
 			return VolumeIdentity{}, capacityErr
@@ -204,8 +209,9 @@ func (s *SPDKLvolManager) CreateVolume(ctx context.Context, devicePath string, d
 		return VolumeIdentity{}, fmt.Errorf("created SPDK lvol %q has capacity %d bytes, want %d", alias, actualBytes, allocatedBytes)
 	}
 	identity := lvolIdentity(created, store, volumeName, actualBytes)
-	if uuid != "" {
-		identity.VolumeUUID = uuid
+	if uuid == "" || uuid != identity.VolumeUUID || created.UUID == "" || !slices.Contains(created.Aliases, alias) ||
+		created.DriverSpecific.Lvol == nil || created.DriverSpecific.Lvol.LvolStoreUUID != store.UUID {
+		return VolumeIdentity{}, fmt.Errorf("SPDK create response disagrees with lvol UUID or alias for %s", alias)
 	}
 	return identity, nil
 }
@@ -315,6 +321,14 @@ func validateLvolOwnership(candidate spdkBdev, stores []spdkLvstore, identity Vo
 }
 
 func (s *SPDKLvolManager) DeleteVolume(ctx context.Context, devicePath string, deviceName string, volumeName string, identity VolumeIdentity) error {
+	if identity.BaseBdev != "" {
+		if err := identity.ValidateAllocation(true, volumeName, identity.CapacityBytes); err != nil {
+			return err
+		}
+		if err := CallSPDKRPCContext(ctx, "bdev_wait_for_examine", nil); err != nil {
+			return err
+		}
+	}
 	stores, err := listSPDKLvstores(ctx)
 	if err != nil {
 		return err
@@ -326,6 +340,19 @@ func (s *SPDKLvolManager) DeleteVolume(ctx context.Context, devicePath string, d
 	candidate, err := resolveLvolForDeletion(bdevs, volumeName, identity)
 	if err != nil {
 		return err
+	}
+	if identity.BaseBdev != "" {
+		current, err := inspectLvol(stores, bdevs, identity.BaseBdev, volumeName)
+		if candidate == nil && errors.Is(err, ErrVolumeAbsent) &&
+			current.VolumeStoreUUID == identity.VolumeStoreUUID && current.VolumeStoreName == identity.VolumeStoreName {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := CompareAllocation(identity, current); err != nil {
+			return err
+		}
 	}
 	if candidate == nil {
 		return nil
@@ -348,6 +375,11 @@ func (s *SPDKLvolManager) DeleteVolume(ctx context.Context, devicePath string, d
 			return fmt.Errorf("delete SPDK lvol %q: %w", candidate.Name, deleteErr)
 		}
 		return fmt.Errorf("SPDK lvol %q still exists after deletion", candidate.Name)
+	}
+	if identity.BaseBdev != "" {
+		if _, err := inspectLvol(stores, bdevs, identity.BaseBdev, volumeName); !errors.Is(err, ErrVolumeAbsent) {
+			return fmt.Errorf("could not verify SPDK lvol absence after deletion: %v", err)
+		}
 	}
 	return nil
 }

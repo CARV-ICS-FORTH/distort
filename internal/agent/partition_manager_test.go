@@ -23,11 +23,16 @@ import (
 	attachmentidentity "distort/internal/attachment"
 	"distort/internal/placementauth"
 	"distort/internal/rdmahealth"
+	"distort/internal/volumeidentity"
 )
 
 const testNQN = "nqn.test"
 
 type countingBackend struct {
+	healthErr   error
+	exportErr   error
+	accessCalls atomic.Int32
+
 	exportCalls atomic.Int32
 	setupError  error
 	setupCalls  atomic.Int32
@@ -38,12 +43,18 @@ func (b *countingBackend) SetupDevice(context.Context, plugins.DeviceBinding, ma
 	b.setupCalls.Add(1)
 	return b.setupError
 }
-func (b *countingBackend) ExportVolume(context.Context, string, string, string, int, map[string]string) (string, error) {
+func (b *countingBackend) ExportVolume(_ context.Context, name, _, _ string, _ int, _ map[string]string) (string, error) {
 	b.exportCalls.Add(1)
-	return testNQN, nil
+	return volumeidentity.NQN(name), b.exportErr
 }
-func (b *countingBackend) UnexportVolume(context.Context, string) error              { return nil }
-func (b *countingBackend) ReconcileHostAccess(context.Context, string, string) error { return nil }
+func (b *countingBackend) UnexportVolume(context.Context, string) error { return nil }
+func (b *countingBackend) ReconcileHostAccess(context.Context, string, string) error {
+	b.accessCalls.Add(1)
+	return nil
+}
+func (b *countingBackend) CheckExport(context.Context, string, string, string, int, map[string]string) error {
+	return b.healthErr
+}
 
 type transientSetupBackend struct {
 	setupCalls atomic.Int32
@@ -82,18 +93,37 @@ func (b *transientSetupBackend) ReconcileHostAccess(context.Context, string, str
 }
 
 type countingVolumeManager struct {
+	setupErr, createErr error
+	inspectErr          error
+	observed            plugins.VolumeIdentity
+	inspectCalls        atomic.Int32
+
 	createCalls atomic.Int32
 	setupCalls  atomic.Int32
 }
 
 func (m *countingVolumeManager) Name() string { return "claim-counting-manager" }
+func (m *countingVolumeManager) InspectVolume(_ context.Context, _, _, name string, size int64) (plugins.VolumeIdentity, error) {
+	m.inspectCalls.Add(1)
+	if m.inspectErr != nil {
+		return plugins.VolumeIdentity{}, m.inspectErr
+	}
+	if m.observed.BackendVolumeID != "" {
+		return m.observed, nil
+	}
+	if m.setupCalls.Load() == 0 {
+		return plugins.VolumeIdentity{}, plugins.ErrStorageAbsent
+	}
+	return plugins.VolumeIdentity{DiskUUID: "original-disk", VolumeName: name, StartBytes: 1 << 20, EndBytes: (1 << 20) + size - 1}, plugins.ErrVolumeAbsent
+}
 func (m *countingVolumeManager) SetupStorage(context.Context, string, string) error {
 	m.setupCalls.Add(1)
-	return nil
+	return m.setupErr
 }
-func (m *countingVolumeManager) CreateVolume(context.Context, string, string, string, int64) (plugins.VolumeIdentity, error) {
+func (m *countingVolumeManager) CreateVolume(_ context.Context, _, _, name string, size int64) (plugins.VolumeIdentity, error) {
 	m.createCalls.Add(1)
-	return plugins.VolumeIdentity{BackendVolumeID: "/dev/test", CapacityBytes: 1024 * 1024 * 1024}, nil
+	m.observed = plugins.VolumeIdentity{BackendVolumeID: "/dev/test", CapacityBytes: size, DiskUUID: "original-disk", PartitionUUID: "original-part", VolumeName: name, StartBytes: 1 << 20, EndBytes: (1 << 20) + size - 1}
+	return m.observed, m.createErr
 }
 func (m *countingVolumeManager) DeleteVolume(context.Context, string, string, string, plugins.VolumeIdentity) error {
 	return nil
@@ -118,6 +148,7 @@ func (b *namedTestBackend) UnexportVolume(context.Context, string) error {
 func (b *namedTestBackend) ReconcileHostAccess(context.Context, string, string) error { return nil }
 
 type recordingDeleteManager struct {
+	countingVolumeManager
 	devicePath      string
 	deviceName      string
 	volumeName      string
@@ -126,6 +157,7 @@ type recordingDeleteManager struct {
 }
 
 type retryDeleteManager struct {
+	countingVolumeManager
 	calls atomic.Int32
 }
 
@@ -532,18 +564,18 @@ func TestPartitionManagerRecoversExistingAllocationWhileDeviceIsTemporarilyUnava
 			ParentDeviceSerialNumber: claim.Spec.SerialNumber, ClaimRef: claimRef,
 			TargetBackend: backend.Name(), VolumeManager: manager.Name(),
 		},
-		Status: storagev1alpha1.NVMePartitionStatus{
-			ExternalID: "existing-external-id", BackendVolumeID: "existing-backend-volume",
-		},
 	}
+	partition.Status.ExternalID, partition.Status.VolumeID = identitiesForPartition(partition)
+	manager.observed = plugins.VolumeIdentity{VolumeName: partition.Status.ExternalID, BackendVolumeID: "/dev/nvme0n1p1", DiskUUID: "original-disk", PartitionUUID: "original-part", StartBytes: 1 << 20, EndBytes: (101 << 20) - 1, CapacityBytes: 100 << 20}
+	storeIdentity(&partition.Status, manager.observed)
 	testClient := newPartitionManagerClient(t, claim, device, partition)
 	reconciler := &PartitionManager{Client: testClient, NodeName: "node-a", probe: testControllerProbe(t, claim.Spec.SerialNumber)}
-	_, _ = reconciler.Reconcile(context.Background(), reconcile.Request{
+	_, err := reconciler.Reconcile(context.Background(), reconcile.Request{
 		NamespacedName: types.NamespacedName{Name: partition.Name, Namespace: partition.Namespace},
 	})
 
-	if calls := backend.setupCalls.Load(); calls != 1 {
-		t.Fatalf("backend SetupDevice was called %d times during authorized recovery, want 1", calls)
+	if err != nil || backend.exportCalls.Load() != 1 || manager.createCalls.Load() != 0 || manager.setupCalls.Load() != 0 {
+		t.Fatalf("verified allocation recovery failed or repeated creation: %v", err)
 	}
 }
 
@@ -696,7 +728,7 @@ func TestSPDKTeardownPassesThePersistedLvolIdentity(t *testing.T) {
 			VolumeManager:            manager.Name(),
 		},
 		Status: storagev1alpha1.NVMePartitionStatus{
-			NQN:             "nqn.test:spdk-delete",
+			NQN: "nqn.test:spdk-delete", ExternalID: "volume-id", AllocatedCapacity: resource.MustParse("100Mi"),
 			BackendVolumeID: "lvs_node-a-serial-1n1/volume-id",
 			SPDKBaseBdev:    "node-a-serial-1n1",
 			SPDKLvstoreName: "lvs_node-a-serial-1n1",
@@ -715,7 +747,7 @@ func TestSPDKTeardownPassesThePersistedLvolIdentity(t *testing.T) {
 	}
 	wantIdentity := plugins.VolumeIdentity{
 		BackendVolumeID: "lvs_node-a-serial-1n1/volume-id",
-		CapacityBytes:   0,
+		CapacityBytes:   100 << 20,
 		BaseBdev:        "node-a-serial-1n1",
 		VolumeStoreName: "lvs_node-a-serial-1n1",
 		VolumeStoreUUID: "store-uuid",
@@ -747,14 +779,15 @@ func TestSPDKTeardownRetriesAfterUnexportBeforeLvolDeletion(t *testing.T) {
 			DeletionTimestamp: &now,
 		},
 		Spec: storagev1alpha1.NVMePartitionSpec{
-			NodeName:                 "node-a",
+			Size: resource.MustParse("64Mi"), NodeName: "node-a",
 			ParentDeviceSerialNumber: "SERIAL-1",
 			TargetBackend:            "spdk",
 			VolumeManager:            manager.Name(),
 		},
 		Status: storagev1alpha1.NVMePartitionStatus{
 			NQN:             "nqn.test:retry-spdk-delete",
-			BackendVolumeID: "store/volume",
+			BackendVolumeID: "store/volume", ExternalID: "volume", AllocatedCapacity: resource.MustParse("64Mi"),
+			SPDKBaseBdev: "diskn1", SPDKLvstoreName: "store", SPDKLvstoreUUID: "store-id", SPDKLvolName: "volume", SPDKLvolUUID: "volume-id",
 		},
 	}
 	testClient := newPartitionManagerClient(t, partition)

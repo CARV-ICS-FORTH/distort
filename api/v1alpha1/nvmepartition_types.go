@@ -107,6 +107,11 @@ type NVMePartitionSpec struct {
 }
 
 // NVMePartitionStatus defines the observed state of NVMePartition.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.allocationPhase) || (has(self.allocationPhase) && (self.allocationPhase == oldSelf.allocationPhase || (oldSelf.allocationPhase == 'Planned' && self.allocationPhase in ['Preparing','Creating']) || (oldSelf.allocationPhase == 'Preparing' && self.allocationPhase == 'Creating') || (oldSelf.allocationPhase == 'Creating' && self.allocationPhase == 'Verified') || (oldSelf.allocationPhase == 'Verified' && self.allocationPhase == 'Publishing')))",message="allocation phase cannot be reset or skip verification"
+// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.externalID) || has(self.externalID)) && (!has(oldSelf.volumeID) || has(self.volumeID))",message="preserve allocation ownership"
+// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.kernelDiskUUID) || has(self.kernelDiskUUID)) && (!has(oldSelf.kernelPartitionUUID) || has(self.kernelPartitionUUID)) && (!has(oldSelf.kernelStartBytes) || has(self.kernelStartBytes)) && (!has(oldSelf.kernelEndBytes) || has(self.kernelEndBytes))",message="preserve kernel allocation identity"
+// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.spdkBaseBdev) || has(self.spdkBaseBdev)) && (!has(oldSelf.spdkLvstoreName) || has(self.spdkLvstoreName)) && (!has(oldSelf.spdkLvstoreUUID) || has(self.spdkLvstoreUUID)) && (!has(oldSelf.spdkLvolName) || has(self.spdkLvolName)) && (!has(oldSelf.spdkLvolUUID) || has(self.spdkLvolUUID))",message="preserve SPDK allocation identity"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.allocationPhase) || !(oldSelf.allocationPhase in ['Verified','Publishing']) || !has(oldSelf.allocatedCapacity) || (has(self.allocatedCapacity) && self.allocatedCapacity == oldSelf.allocatedCapacity)",message="verified allocation capacity is immutable"
 type NVMePartitionStatus struct {
 	// PlacementFingerprint binds the manager-authorized node, device, and claim
 	// selection to this exact NVMePartition UID.
@@ -120,12 +125,42 @@ type NVMePartitionStatus struct {
 	State NVMePartitionState `json:"state,omitempty"`
 
 	// ExternalID is the immutable, globally unique identifier used for backend resources.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="ExternalID is immutable"
 	// +optional
 	ExternalID string `json:"externalID,omitempty"`
 
 	// VolumeID is the opaque CSI handle identifying this exact namespaced object and UID.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="VolumeID is immutable"
 	// +optional
 	VolumeID string `json:"volumeID,omitempty"`
+
+	// AllocationPhase records the durable boundary before each storage mutation.
+	// An absent phase on a prior allocation requires legacy identity verification.
+	// +kubebuilder:validation:Enum=Planned;Preparing;Creating;Verified;Publishing
+	// +optional
+	AllocationPhase string `json:"allocationPhase,omitempty"`
+
+	// KernelDiskUUID is the GPT disk GUID of the managed namespace.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="kernel disk GUID is immutable"
+	// +optional
+	KernelDiskUUID string `json:"kernelDiskUUID,omitempty"`
+
+	// KernelPartitionUUID is the GPT unique partition GUID across Linux path changes.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="kernel partition GUID is immutable"
+	// +optional
+	KernelPartitionUUID string `json:"kernelPartitionUUID,omitempty"`
+
+	// KernelStartBytes and KernelEndBytes are inclusive GPT extent boundaries.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="kernel extent start is immutable"
+	// +optional
+	KernelStartBytes int64 `json:"kernelStartBytes,omitempty"`
+
+	// KernelEndBytes is the last byte in the reserved extent.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="kernel extent end is immutable"
+	// +optional
+	KernelEndBytes int64 `json:"kernelEndBytes,omitempty"`
 
 	// BackendVolumeID is the block path or logical-volume identity returned by the volume manager.
 	// +optional
@@ -136,22 +171,27 @@ type NVMePartitionStatus struct {
 	AllocatedCapacity resource.Quantity `json:"allocatedCapacity,omitempty"`
 
 	// SPDKBaseBdev is the exact SPDK namespace bdev backing the logical volume.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="SPDKBaseBdev is immutable"
 	// +optional
 	SPDKBaseBdev string `json:"spdkBaseBdev,omitempty"`
 
 	// SPDKLvstoreName is the logical volume store name used during provisioning.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="SPDKLvstoreName is immutable"
 	// +optional
 	SPDKLvstoreName string `json:"spdkLvstoreName,omitempty"`
 
 	// SPDKLvstoreUUID is the immutable UUID of the logical volume store.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="SPDKLvstoreUUID is immutable"
 	// +optional
 	SPDKLvstoreUUID string `json:"spdkLvstoreUUID,omitempty"`
 
 	// SPDKLvolName is the logical volume name within its store.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="SPDKLvolName is immutable"
 	// +optional
 	SPDKLvolName string `json:"spdkLvolName,omitempty"`
 
 	// SPDKLvolUUID is the immutable UUID of the logical volume bdev.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="SPDKLvolUUID is immutable"
 	// +optional
 	SPDKLvolUUID string `json:"spdkLvolUUID,omitempty"`
 

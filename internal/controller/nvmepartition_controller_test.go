@@ -208,6 +208,63 @@ var _ = Describe("NVMePartition placement", func() {
 		return reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: namespace}})
 	}
 
+	It("preserves allocation phases and rejects changed storage identities", Label("F27"), func() {
+		const kernelBackend = "kernel"
+		for _, backend := range []string{kernelBackend, "spdk"} {
+			key := client.ObjectKey{Namespace: namespace, Name: "f27-" + backend}
+			createPartition(key.Name, "64Mi", backend)
+			var part storagev1alpha1.NVMePartition
+			Expect(k8sClient.Get(ctx, key, &part)).To(Succeed())
+			for _, phase := range []string{"Planned", "Preparing", "Creating", "Verified", "Publishing"} {
+				part.Status.AllocationPhase = phase
+				if phase == "Creating" {
+					if backend == kernelBackend {
+						part.Status.KernelDiskUUID = "disk-guid"
+						part.Status.KernelStartBytes = 1 << 20
+						part.Status.KernelEndBytes = (65 << 20) - 1
+					} else {
+						part.Status.SPDKBaseBdev = "diskn1"
+						part.Status.SPDKLvstoreUUID = "store-uuid"
+					}
+				}
+				if phase == "Verified" {
+					part.Status.AllocatedCapacity = resource.MustParse("64Mi")
+					if backend == kernelBackend {
+						part.Status.KernelPartitionUUID = "partition-guid"
+					} else {
+						part.Status.SPDKLvolUUID = "lvol-uuid"
+					}
+				}
+				Expect(k8sClient.Status().Update(ctx, &part)).To(Succeed())
+				var current storagev1alpha1.NVMePartition
+				Expect(k8sClient.Get(ctx, key, &current)).To(Succeed())
+				Expect(current.Status.AllocationPhase).To(Equal(phase))
+				part = current
+			}
+			reset := part.DeepCopy()
+			reset.Status.AllocationPhase = "Planned"
+			Expect(apierrors.IsInvalid(k8sClient.Status().Update(ctx, reset))).To(BeTrue())
+			resized := part.DeepCopy()
+			resized.Status.AllocatedCapacity = resource.MustParse("128Mi")
+			Expect(apierrors.IsInvalid(k8sClient.Status().Update(ctx, resized))).To(BeTrue())
+			cleared := part.DeepCopy()
+			cleared.Status.KernelStartBytes = 0
+			cleared.Status.SPDKLvstoreUUID = ""
+			Expect(apierrors.IsInvalid(k8sClient.Status().Update(ctx, cleared))).To(BeTrue())
+			if backend == kernelBackend {
+				Expect(part.Status.KernelPartitionUUID).To(Equal("partition-guid"))
+				changed := part.DeepCopy()
+				changed.Status.KernelStartBytes += 512
+				Expect(apierrors.IsInvalid(k8sClient.Status().Update(ctx, changed))).To(BeTrue())
+				part.Status.KernelPartitionUUID = "different-guid"
+			} else {
+				Expect(part.Status.SPDKLvolUUID).To(Equal("lvol-uuid"))
+				part.Status.SPDKLvolUUID = "replacement-uuid"
+			}
+			Expect(apierrors.IsInvalid(k8sClient.Status().Update(ctx, &part))).To(BeTrue())
+		}
+	})
+
 	It("chooses the claimed compatible device with the most free capacity", func() {
 		createDeviceWithTotal("placement-small", "node-small", "serial-small", "3Gi", "3Gi", "", storagev1alpha1.NVMeDeviceStateClaimed)
 		createDeviceWithTotal("placement-large", "node-large", "serial-large", "8Gi", "8Gi", "spdk", storagev1alpha1.NVMeDeviceStateClaimed)

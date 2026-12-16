@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -9,7 +10,6 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -69,18 +69,6 @@ func identitiesForPartition(partition *storagev1alpha1.NVMePartition) (externalI
 		volumeID = derived.VolumeHandle
 	}
 	return externalID, volumeID
-}
-
-func backendVolumeIdentity(status storagev1alpha1.NVMePartitionStatus) plugins.VolumeIdentity {
-	return plugins.VolumeIdentity{
-		BackendVolumeID: status.BackendVolumeID,
-		CapacityBytes:   status.AllocatedCapacity.Value(),
-		BaseBdev:        status.SPDKBaseBdev,
-		VolumeStoreName: status.SPDKLvstoreName,
-		VolumeStoreUUID: status.SPDKLvstoreUUID,
-		VolumeName:      status.SPDKLvolName,
-		VolumeUUID:      status.SPDKLvolUUID,
-	}
 }
 
 // PartitionManager watches for NVMePartitions assigned to this node and acts on them.
@@ -195,9 +183,22 @@ func (p *PartitionManager) updatePartitionStatus(ctx context.Context, original *
 	if latest.UID != original.UID || latest.Generation != original.Generation || !latest.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("partition %s changed before status update", original.Name)
 	}
+	if !sameAllocation(latest.Status, original.Status) {
+		return fmt.Errorf("partition %s allocation changed before status update", original.Name)
+	}
 	base := latest.DeepCopy()
 	updateFn(&latest.Status)
-	return p.Status().Patch(ctx, &latest, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+	expected := latest.Status
+	if err := p.Status().Patch(ctx, &latest, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
+	}
+	// Old CRDs may silently prune fields. Never mutate storage unless the
+	// server returned the exact phase and identifiers requested.
+	if !sameAllocation(expected, latest.Status) {
+		return fmt.Errorf("allocation status was not persisted, verify installed CRDs")
+	}
+	*original = latest
+	return nil
 }
 
 func (p *PartitionManager) rdmaEndpoint(ctx context.Context) (string, error) {
@@ -224,8 +225,11 @@ func (p *PartitionManager) verifyProvisioningAuthorization(ctx context.Context, 
 	if current.UID == "" || current.UID != partition.UID || current.Generation != partition.Generation || !current.DeletionTimestamp.IsZero() || current.Spec.NodeName != p.NodeName {
 		return nil, fmt.Errorf("NVMePartition %s changed or is terminating", partition.Name)
 	}
+	if !sameAllocation(current.Status, partition.Status) {
+		return nil, fmt.Errorf("allocation identity changed during reconciliation")
+	}
 	partition = &current
-	recoveringExistingAllocation := partition.Status.BackendVolumeID != ""
+	recoveringExistingAllocation := recordedAllocation(partition)
 	if (!recoveringExistingAllocation || partition.Status.PlacementFingerprint != "") && !placementauth.IsAuthorized(partition) {
 		return nil, fmt.Errorf("NVMePartition %s placement was not authorized by the management controller", partition.Name)
 	}
@@ -306,7 +310,7 @@ func (p *PartitionManager) rejectUnauthorizedProvisioning(
 ) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	reason := "ClaimOwnershipInvalid"
-	if partition.Status.BackendVolumeID == "" && !placementauth.IsAuthorized(partition) {
+	if !recordedAllocation(partition) && !placementauth.IsAuthorized(partition) {
 		reason = placementNotAuthorizedReason
 	}
 	logger.Error(err, "Refused to provision unauthorized NVMePartition", "partition", partition.Name, "reason", reason)
@@ -505,6 +509,22 @@ func (p *PartitionManager) reconcilePartitionDeletion(
 	logger := log.FromContext(ctx)
 	logger.Info("Cleaning up NVMePartition", "partition", partition.Name)
 
+	// A Planned or Preparing request has never issued a volume create.
+	// An unknown creation result or a legacy path alone cannot authorize
+	// physical deletion. Preserve the finalizer and the operator's evidence.
+	phase := partition.Status.AllocationPhase
+	if phase == allocationPlanned || phase == allocationPreparing {
+		if backendVolumeIdentity(partition.Status) != (plugins.VolumeIdentity{}) || partition.Status.NQN != "" {
+			return fmt.Errorf("conflicting storage evidence during deletion")
+		}
+		if err := p.clearInactiveBackend(ctx, partition, resolved.targetBackendName); err != nil {
+			return err
+		}
+		return p.finishPartitionDeletion(ctx, key, partition)
+	}
+	if !recordedAllocation(partition) {
+		return fmt.Errorf("cannot verify original allocation for deletion, operator review required")
+	}
 	nqn := partition.Status.NQN
 	if nqn == "" {
 		nqn = volumeidentity.NQN(externalID)
@@ -535,11 +555,15 @@ func (p *PartitionManager) reconcilePartitionDeletion(
 		}
 	}
 
+	return p.finishPartitionDeletion(ctx, key, partition)
+}
+
+func (p *PartitionManager) finishPartitionDeletion(ctx context.Context, key types.NamespacedName, partition *storagev1alpha1.NVMePartition) error {
 	var latest storagev1alpha1.NVMePartition
 	if err := p.reader().Get(ctx, key, &latest); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if latest.UID != partition.UID || latest.Generation != partition.Generation || latest.DeletionTimestamp.IsZero() {
+	if latest.UID != partition.UID || latest.Generation != partition.Generation || latest.DeletionTimestamp.IsZero() || !sameAllocation(latest.Status, partition.Status) {
 		return fmt.Errorf("partition changed during teardown")
 	}
 	base := latest.DeepCopy()
@@ -557,11 +581,12 @@ func (p *PartitionManager) ensurePartitionIdentityAndFinalizer(
 		if err := p.updatePartitionStatus(ctx, partition, func(status *storagev1alpha1.NVMePartitionStatus) {
 			status.ExternalID = externalID
 			status.VolumeID = volumeID
+			if freshRequest(partition) {
+				status.AllocationPhase = allocationPlanned
+			}
 		}); err != nil {
 			return err
 		}
-		partition.Status.ExternalID = externalID
-		partition.Status.VolumeID = volumeID
 	}
 	if controllerutil.ContainsFinalizer(partition, partitionFinalizer) {
 		return nil
@@ -570,7 +595,7 @@ func (p *PartitionManager) ensurePartitionIdentityAndFinalizer(
 	if err := p.reader().Get(ctx, client.ObjectKeyFromObject(partition), &latest); err != nil {
 		return err
 	}
-	if latest.UID != partition.UID || latest.Generation != partition.Generation || !latest.DeletionTimestamp.IsZero() {
+	if latest.UID != partition.UID || latest.Generation != partition.Generation || !latest.DeletionTimestamp.IsZero() || !sameAllocation(latest.Status, partition.Status) {
 		return fmt.Errorf("partition changed before finalization")
 	}
 	*partition = latest
@@ -599,44 +624,19 @@ func (p *PartitionManager) reconcileExportedPartition(
 				log.FromContext(ctx).Error(err, "Export health could not be observed; retrying without mutation", "nqn", partition.Status.NQN)
 				return true, ctrl.Result{RequeueAfter: partitionRetryInterval}, nil
 			}
-			log.FromContext(ctx).Error(err, "Export health check failed; re-provisioning", "nqn", partition.Status.NQN)
+			log.FromContext(ctx).Error(err, "Export health check failed, verifying backing storage before repair", "nqn", partition.Status.NQN)
 			return false, ctrl.Result{}, nil
 		}
+	}
+	if err := p.verifyExportedStorage(ctx, partition); err != nil {
+		result, failure := p.retryableProvisioningFailure(ctx, partition, "StorageUnverified", err)
+		return true, result, failure
 	}
 	if err := p.reconcileAttachmentAccess(ctx, partition, backend); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to reconcile exclusive NVMe host access", "nqn", partition.Status.NQN)
 		return true, ctrl.Result{}, err
 	}
 	return true, ctrl.Result{RequeueAfter: exportedHealthInterval}, nil
-}
-
-func (p *PartitionManager) persistBackendVolumeIdentity(
-	ctx context.Context,
-	partition *storagev1alpha1.NVMePartition,
-	created plugins.VolumeIdentity,
-) error {
-	if backendVolumeIdentity(partition.Status) == created {
-		return nil
-	}
-	if err := p.updatePartitionStatus(ctx, partition, func(status *storagev1alpha1.NVMePartitionStatus) {
-		status.BackendVolumeID = created.BackendVolumeID
-		status.AllocatedCapacity = *resource.NewQuantity(created.CapacityBytes, resource.BinarySI)
-		status.SPDKBaseBdev = created.BaseBdev
-		status.SPDKLvstoreName = created.VolumeStoreName
-		status.SPDKLvstoreUUID = created.VolumeStoreUUID
-		status.SPDKLvolName = created.VolumeName
-		status.SPDKLvolUUID = created.VolumeUUID
-	}); err != nil {
-		return err
-	}
-	partition.Status.BackendVolumeID = created.BackendVolumeID
-	partition.Status.AllocatedCapacity = *resource.NewQuantity(created.CapacityBytes, resource.BinarySI)
-	partition.Status.SPDKBaseBdev = created.BaseBdev
-	partition.Status.SPDKLvstoreName = created.VolumeStoreName
-	partition.Status.SPDKLvstoreUUID = created.VolumeStoreUUID
-	partition.Status.SPDKLvolName = created.VolumeName
-	partition.Status.SPDKLvolUUID = created.VolumeUUID
-	return nil
 }
 
 func (p *PartitionManager) provisionPartition(
@@ -672,11 +672,6 @@ func (p *PartitionManager) provisionPartition(
 		}
 		return p.retryableProvisioningFailure(ctx, partition, reason, err)
 	}
-	deviceName := observed.Name
-	devicePath := "/dev/" + deviceName + "n1"
-	if observed.SPDK {
-		devicePath = deviceName
-	}
 	device, err = p.revalidateDevice(ctx, partition, device, resolved.targetBackendName)
 	if err != nil {
 		return p.rejectUnauthorizedProvisioning(ctx, partition, err)
@@ -691,28 +686,12 @@ func (p *PartitionManager) provisionPartition(
 	if err := p.confirmStorageDevice(ctx, partition, device, observed); err != nil {
 		return p.terminalProvisioningFailure(ctx, partition, postflightFailure, err)
 	}
-	if err := resolved.volumeManager.SetupStorage(ctx, devicePath, deviceName); err != nil {
-		logger.Error(err, "Failed to configure storage slicing")
-		return p.retryableProvisioningFailure(ctx, partition, "StorageSetupFailed", err)
-	}
-	if err := p.confirmStorageDevice(ctx, partition, device, observed); err != nil {
-		return p.terminalProvisioningFailure(ctx, partition, postflightFailure, err)
-	}
-	created, err := resolved.volumeManager.CreateVolume(ctx, devicePath, deviceName, externalID, partition.Spec.Size.Value())
-	if err != nil {
-		logger.Error(err, "Failed to carve volume from device")
-		return p.retryableProvisioningFailure(ctx, partition, "VolumeCreationFailed", err)
-	}
-	if created.BackendVolumeID == "" {
-		err := fmt.Errorf("volume manager %s returned an empty backend volume ID", resolved.volumeManagerName)
-		return p.terminalProvisioningFailure(ctx, partition, "InvalidVolumeIdentity", err)
-	}
-	if created.CapacityBytes < requestedAllocation {
-		err := fmt.Errorf("volume manager %s allocated %d bytes, below required %d", resolved.volumeManagerName, created.CapacityBytes, requestedAllocation)
-		return p.terminalProvisioningFailure(ctx, partition, "InsufficientAllocation", err)
-	}
-	if err := p.persistBackendVolumeIdentity(ctx, partition, created); err != nil {
-		return ctrl.Result{}, err
+	op := allocation{manager: p, part: partition, device: device, controller: observed, volume: resolved.volumeManager, size: requestedAllocation}
+	if err := op.resolve(ctx); err != nil {
+		if errors.Is(err, errControllerChanged) {
+			return p.terminalProvisioningFailure(ctx, partition, postflightFailure, err)
+		}
+		return p.retryableProvisioningFailure(ctx, partition, "StorageUnverified", err)
 	}
 
 	portalIP, err := p.rdmaEndpoint(ctx)
@@ -722,7 +701,17 @@ func (p *PartitionManager) provisionPartition(
 	if err := p.confirmStorageDevice(ctx, partition, device, observed); err != nil {
 		return p.terminalProvisioningFailure(ctx, partition, postflightFailure, err)
 	}
-	nqn, err := resolved.targetBackend.ExportVolume(ctx, externalID, created.BackendVolumeID, portalIP, 4420, partition.Spec.TargetOptions)
+	verified, err := op.verified(ctx)
+	if err != nil || verified.BackendVolumeID != partition.Status.BackendVolumeID {
+		if err == nil {
+			err = fmt.Errorf("backend path changed before export")
+		}
+		return p.retryableProvisioningFailure(ctx, partition, "StorageUnverified", err)
+	}
+	if _, err := p.revalidateDevice(ctx, partition, device, resolved.targetBackendName); err != nil {
+		return p.rejectUnauthorizedProvisioning(ctx, partition, err)
+	}
+	nqn, err := resolved.targetBackend.ExportVolume(ctx, externalID, verified.BackendVolumeID, portalIP, 4420, partition.Spec.TargetOptions)
 	if err != nil {
 		logger.Error(err, "Failed to export volume as target")
 		return p.retryableProvisioningFailure(ctx, partition, "ExportFailed", err)

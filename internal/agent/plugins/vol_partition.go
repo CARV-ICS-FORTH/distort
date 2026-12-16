@@ -273,11 +273,7 @@ func (pv *PartedVolumeManager) CreateVolume(ctx context.Context, devicePath stri
 		if err := waitForPartition(ctx, path); err != nil {
 			return VolumeIdentity{}, err
 		}
-		return VolumeIdentity{
-			BackendVolumeID: path,
-			CapacityBytes:   capacityBytes,
-			VolumeName:      volumeName,
-		}, nil
+		return inspectPartition(ctx, devicePath, volumeName, allocatedBytes)
 	}
 
 	partitionNumber := lowestAvailablePartitionNumber(partitions)
@@ -318,11 +314,7 @@ func (pv *PartedVolumeManager) CreateVolume(ctx context.Context, devicePath stri
 	if err := waitForPartition(ctx, path); err != nil {
 		return VolumeIdentity{}, err
 	}
-	return VolumeIdentity{
-		BackendVolumeID: path,
-		CapacityBytes:   capacityBytes,
-		VolumeName:      volumeName,
-	}, nil
+	return inspectPartition(ctx, devicePath, volumeName, allocatedBytes)
 }
 
 func (pv *PartedVolumeManager) DeleteVolume(ctx context.Context, devicePath string, deviceName string, volumeName string, identity VolumeIdentity) error {
@@ -330,41 +322,38 @@ func (pv *PartedVolumeManager) DeleteVolume(ctx context.Context, devicePath stri
 	lock.Lock()
 	defer lock.Unlock()
 
-	partitions, _, err := readPartedTable(ctx, devicePath, false)
+	if err := identity.ValidateAllocation(false, volumeName, identity.CapacityBytes); err != nil {
+		return fmt.Errorf("cannot safely delete kernel allocation: %w", err)
+	}
+	found, err := inspectPartition(ctx, devicePath, volumeName, 0)
+	if errors.Is(err, ErrVolumeAbsent) && found.DiskUUID == identity.DiskUUID {
+		// A renamed partition is not an absent partition.
+		parts, _, readErr := readPartedTable(ctx, devicePath, false)
+		if readErr != nil {
+			return readErr
+		}
+		for _, part := range parts {
+			guid, probeErr := probeGUID(ctx, partitionPath(devicePath, part.number), "PART_ENTRY_UUID")
+			if probeErr != nil {
+				return probeErr
+			}
+			if guid == identity.PartitionUUID {
+				return fmt.Errorf("partition %s changed ownership", guid)
+			}
+		}
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-
-	var target *partedPartition
-	if identity.BackendVolumeID != "" {
-		number, err := partitionNumberFromPath(devicePath, identity.BackendVolumeID)
-		if err != nil {
-			return err
-		}
-		for index := range partitions {
-			if partitions[index].number == number {
-				target = &partitions[index]
-				break
-			}
-		}
-		if target == nil {
-			return nil
-		}
-		if target.name != volumeName {
-			return fmt.Errorf("refusing to delete %s: partition p%d is owned by %q, not %q", identity.BackendVolumeID, number, target.name, volumeName)
-		}
-	} else {
-		matches := partitionsNamed(partitions, volumeName)
-		if len(matches) == 0 {
-			return nil
-		}
-		if len(matches) > 1 {
-			return fmt.Errorf("refusing ambiguous deletion: %d partitions are owned by %q", len(matches), volumeName)
-		}
-		target = &matches[0]
+	if err := CompareAllocation(identity, found); err != nil {
+		return err
 	}
-
-	klog.InfoS("Removing partition", "partitionNumber", target.number, "volume", volumeName, "devicePath", devicePath)
-	_, err = runParted(ctx, "-s", devicePath, "rm", strconv.Itoa(target.number))
+	number, err := partitionNumberFromPath(devicePath, found.BackendVolumeID)
+	if err != nil {
+		return err
+	}
+	klog.InfoS("Removing verified partition", "partitionNumber", number, "volume", volumeName, "devicePath", devicePath)
+	_, err = runParted(ctx, "-s", devicePath, "rm", strconv.Itoa(number))
 	return err
 }
