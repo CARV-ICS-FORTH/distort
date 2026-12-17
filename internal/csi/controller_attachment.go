@@ -2,6 +2,7 @@ package csi
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
@@ -12,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	storagev1alpha1 "distort/api/v1alpha1"
 	attachmentidentity "distort/internal/attachment"
@@ -29,12 +31,16 @@ func (cs *ControllerServer) ControllerPublishVolume(ctx context.Context, req *cs
 	if err != nil {
 		return nil, err
 	}
-	if partition.Status.State != storagev1alpha1.NVMePartitionStateExported {
+	if !partition.DeletionTimestamp.IsZero() || partition.Status.State != storagev1alpha1.NVMePartitionStateExported {
 		return nil, status.Errorf(codes.FailedPrecondition, "Volume %s is not exported", req.GetVolumeId())
 	}
 
 	key := types.NamespacedName{Namespace: partition.Namespace, Name: attachmentidentity.Name(partition.UID)}
+	var revoked bool
 	for {
+		if err := cs.checkPublishPartition(ctx, partition, nil); err != nil {
+			return nil, err
+		}
 		var existing storagev1alpha1.NVMeVolumeAttachment
 		err := cs.k8sClient.Get(ctx, key, &existing)
 		if apierrors.IsNotFound(err) {
@@ -42,9 +48,11 @@ func (cs *ControllerServer) ControllerPublishVolume(ctx context.Context, req *cs
 			blockOwnerDeletion := true
 			desired := &storagev1alpha1.NVMeVolumeAttachment{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:       key.Name,
-					Namespace:  key.Namespace,
-					Finalizers: []string{attachmentidentity.Finalizer},
+					Name:      key.Name,
+					Namespace: key.Namespace,
+					// The agent installs the fencing finalizer after reserving
+					// the partition. An orphaned pending request is safe to GC.
+					Annotations: map[string]string{attachmentidentity.FingerprintAnnotation: partition.Spec.RequestFingerprint},
 					OwnerReferences: []metav1.OwnerReference{{
 						APIVersion:         storagev1alpha1.GroupVersion.String(),
 						Kind:               "NVMePartition",
@@ -70,13 +78,16 @@ func (cs *ControllerServer) ControllerPublishVolume(ctx context.Context, req *cs
 			existing = *desired
 		} else if err != nil {
 			return nil, status.Errorf(codes.Internal, "Failed to get volume attachment: %v", err)
+		} else if revoked {
+			return nil, status.Error(codes.Aborted, "Attachment replaced during takeover")
 		}
 
-		if existing.Spec.VolumeRef.Name != partition.Name || existing.Spec.VolumeRef.UID != string(partition.UID) {
+		if !matchesVolume(&existing, partition) {
 			return nil, status.Error(codes.FailedPrecondition, "Attachment identity does not match the requested volume")
 		}
 		if !existing.DeletionTimestamp.IsZero() {
-			if err := cs.waitForAttachmentDeleted(ctx, key); err != nil {
+			revoked = true
+			if err := cs.waitForAttachmentDeleted(ctx, key, &existing); err != nil {
 				return nil, err
 			}
 			continue
@@ -87,15 +98,16 @@ func (cs *ControllerServer) ControllerPublishVolume(ctx context.Context, req *cs
 					"Volume is attached to node %q; annotate %s with %s=%q only after confirming the old node is fenced",
 					existing.Spec.NodeID, key.String(), attachmentidentity.ForceDetachAnnotation, existing.Spec.NodeID)
 			}
-			if err := cs.k8sClient.Delete(ctx, &existing); err != nil && !apierrors.IsNotFound(err) {
-				return nil, status.Errorf(codes.Internal, "Failed to begin forced attachment revocation: %v", err)
+			if err := cs.deleteAttachment(ctx, &existing, true); err != nil {
+				return nil, err
 			}
-			if err := cs.waitForAttachmentDeleted(ctx, key); err != nil {
+			revoked = true
+			if err := cs.waitForAttachmentDeleted(ctx, key, &existing); err != nil {
 				return nil, err
 			}
 			continue
 		}
-		if err := cs.waitForAttachmentReady(ctx, key, existing.Spec.AttachmentID); err != nil {
+		if err := cs.waitForAttachmentReady(ctx, key, &existing, partition); err != nil {
 			return nil, err
 		}
 		return &csipb.ControllerPublishVolumeResponse{PublishContext: map[string]string{
@@ -128,13 +140,78 @@ func (cs *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *
 	if req.GetNodeId() != "" && existing.Spec.NodeID != req.GetNodeId() {
 		return &csipb.ControllerUnpublishVolumeResponse{}, nil
 	}
-	if err := cs.k8sClient.Delete(ctx, &existing); err != nil && !apierrors.IsNotFound(err) {
-		return nil, status.Errorf(codes.Internal, "Failed to delete volume attachment: %v", err)
+	if !matchesVolume(&existing, partition) {
+		return nil, status.Error(codes.FailedPrecondition, "Attachment references a different volume")
 	}
-	if err := cs.waitForAttachmentDeleted(ctx, key); err != nil {
+	if existing.DeletionTimestamp.IsZero() {
+		if err := cs.deleteAttachment(ctx, &existing, false); err != nil {
+			return nil, err
+		}
+	}
+	if err := cs.waitForAttachmentDeleted(ctx, key, &existing); err != nil {
 		return nil, err
 	}
 	return &csipb.ControllerUnpublishVolumeResponse{}, nil
+}
+
+func matchesVolume(a *storagev1alpha1.NVMeVolumeAttachment, p *storagev1alpha1.NVMePartition) bool {
+	return a.UID != "" && a.Spec.AttachmentID != "" && a.Spec.VolumeRef.Name == p.Name && a.Spec.VolumeRef.UID == string(p.UID) &&
+		a.Spec.HostNQN == hostNQNForNode(a.Spec.NodeID)
+}
+
+func sameAttachment(a, b *storagev1alpha1.NVMeVolumeAttachment) bool {
+	return a != nil && a.UID == b.UID && a.Spec.AttachmentID == b.Spec.AttachmentID
+}
+
+func (cs *ControllerServer) deleteAttachment(ctx context.Context, a *storagev1alpha1.NVMeVolumeAttachment, force bool) error {
+	err := cs.k8sClient.Delete(ctx, a, client.Preconditions{UID: &a.UID, ResourceVersion: &a.ResourceVersion})
+	if err == nil || apierrors.IsNotFound(err) {
+		return nil
+	}
+	if !apierrors.IsConflict(err) {
+		return status.Errorf(codes.Internal, "Delete attachment: %v", err)
+	}
+	var current storagev1alpha1.NVMeVolumeAttachment
+	err = cs.k8sClient.Get(ctx, client.ObjectKeyFromObject(a), &current)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return status.Errorf(codes.Internal, "Recheck attachment: %v", err)
+	}
+	if !sameAttachment(&current, a) {
+		if force {
+			return status.Error(codes.Aborted, "Attachment replaced during forced revocation")
+		}
+		return nil
+	}
+	if !current.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	if force && current.Annotations[attachmentidentity.ForceDetachAnnotation] != current.Spec.NodeID {
+		return status.Error(codes.FailedPrecondition, "Forced detachment is no longer authorized")
+	}
+	return status.Error(codes.Aborted, "Attachment changed during revocation, retry with current owner")
+}
+
+func (cs *ControllerServer) checkPublishPartition(ctx context.Context, expected *storagev1alpha1.NVMePartition, ready *storagev1alpha1.NVMeVolumeAttachment) error {
+	var current storagev1alpha1.NVMePartition
+	if err := cs.k8sClient.Get(ctx, client.ObjectKeyFromObject(expected), &current); err != nil {
+		if apierrors.IsNotFound(err) {
+			return status.Error(codes.NotFound, "Partition disappeared during publish")
+		}
+		return status.Errorf(codes.Internal, "Read partition during publish: %v", err)
+	}
+	if !samePartition(expected, &current) || current.Status.State != storagev1alpha1.NVMePartitionStateExported {
+		return status.Error(codes.Aborted, "Partition changed during publish")
+	}
+	if ready != nil {
+		fingerprint, present := ready.Annotations[attachmentidentity.FingerprintAnnotation]
+		if present && (fingerprint != current.Spec.RequestFingerprint || current.Annotations[attachmentidentity.GrantAnnotation] != string(ready.UID)) {
+			return status.Error(codes.Aborted, "Partition grant does not match the ready attachment")
+		}
+	}
+	return nil
 }
 
 func (cs *ControllerServer) partitionForVolumeHandle(ctx context.Context, volumeID string) (*storagev1alpha1.NVMePartition, error) {
@@ -168,21 +245,21 @@ func (cs *ControllerServer) attachmentTiming() (time.Duration, time.Duration) {
 	return poll, timeout
 }
 
-func (cs *ControllerServer) waitForAttachmentReady(ctx context.Context, key types.NamespacedName, attachmentID string) error {
+func (cs *ControllerServer) waitForAttachmentReady(ctx context.Context, key types.NamespacedName, expected *storagev1alpha1.NVMeVolumeAttachment, partition *storagev1alpha1.NVMePartition) error {
 	return cs.pollAttachment(ctx, key, func(current *storagev1alpha1.NVMeVolumeAttachment) (bool, error) {
-		if current == nil || !current.DeletionTimestamp.IsZero() {
+		if !sameAttachment(current, expected) || current.Spec != expected.Spec || !current.DeletionTimestamp.IsZero() {
 			return false, status.Error(codes.Aborted, "Volume attachment was revoked while waiting for target authorization")
 		}
-		if current.Status.ObservedAttachmentID == attachmentID && meta.IsStatusConditionTrue(current.Status.Conditions, attachmentidentity.AccessReadyCondition) {
-			return true, nil
+		if slices.Contains(current.Finalizers, attachmentidentity.Finalizer) && current.Status.ObservedAttachmentID == expected.Spec.AttachmentID && meta.IsStatusConditionTrue(current.Status.Conditions, attachmentidentity.AccessReadyCondition) {
+			return true, cs.checkPublishPartition(ctx, partition, current)
 		}
-		return false, nil
+		return false, cs.checkPublishPartition(ctx, partition, nil)
 	}, "Timed out waiting for provider target to authorize attachment")
 }
 
-func (cs *ControllerServer) waitForAttachmentDeleted(ctx context.Context, key types.NamespacedName) error {
+func (cs *ControllerServer) waitForAttachmentDeleted(ctx context.Context, key types.NamespacedName, expected *storagev1alpha1.NVMeVolumeAttachment) error {
 	return cs.pollAttachment(ctx, key, func(current *storagev1alpha1.NVMeVolumeAttachment) (bool, error) {
-		return current == nil, nil
+		return !sameAttachment(current, expected), nil
 	}, "Timed out waiting for provider target to revoke attachment")
 }
 

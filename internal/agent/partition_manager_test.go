@@ -823,3 +823,104 @@ func TestSPDKTeardownRetriesAfterUnexportBeforeLvolDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func f31Objects() (*storagev1alpha1.NVMePartition, *storagev1alpha1.NVMeVolumeAttachment) {
+	part := &storagev1alpha1.NVMePartition{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "f31-volume", UID: "part-uid", Finalizers: []string{partitionFinalizer}},
+		Spec:       storagev1alpha1.NVMePartitionSpec{RequestFingerprint: "test-fingerprint"},
+		Status:     storagev1alpha1.NVMePartitionStatus{State: storagev1alpha1.NVMePartitionStateExported, NQN: testNQN},
+	}
+	a := &storagev1alpha1.NVMeVolumeAttachment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: part.Namespace, Name: attachmentidentity.Name(part.UID), UID: "a-uid",
+			Annotations: map[string]string{attachmentidentity.FingerprintAnnotation: part.Spec.RequestFingerprint},
+		},
+		Spec: storagev1alpha1.NVMeVolumeAttachmentSpec{
+			VolumeRef: storagev1alpha1.NVMeVolumeReference{Name: part.Name, UID: string(part.UID)},
+			NodeID:    "node-a", HostNQN: attachmentidentity.HostNQN("node-a"), AttachmentID: "lifetime-a",
+		},
+	}
+	return part, a
+}
+
+func TestF30AgentSerializesGrants(t *testing.T) {
+	for _, scenario := range []string{"grant", "terminating", "changed fingerprint", "stale request"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			part, a := f31Objects()
+			live := part.DeepCopy()
+			switch scenario {
+			case "terminating":
+				now := metav1.Now()
+				live.DeletionTimestamp = &now
+			case "changed fingerprint":
+				live.Spec.RequestFingerprint = "changed"
+			case "stale request":
+				a.Annotations[attachmentidentity.FingerprintAnnotation] = "stale"
+			}
+			manager := &PartitionManager{Client: newPartitionManagerClient(t, live, a)}
+			backend := &recordingHostAccessBackend{}
+			err := manager.reconcileAttachmentAccess(ctx, part, backend)
+			if scenario != "grant" {
+				for _, host := range backend.hosts {
+					if host != "" {
+						t.Fatalf("granted stale host %s", host)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stored storagev1alpha1.NVMePartition
+			if err := manager.Get(ctx, client.ObjectKeyFromObject(part), &stored); err != nil {
+				t.Fatal(err)
+			}
+			current, err := manager.attachmentForPartition(ctx, part)
+			if err != nil || current == nil || stored.Annotations[attachmentidentity.GrantAnnotation] != string(current.UID) ||
+				len(current.Finalizers) != 1 || current.Finalizers[0] != attachmentidentity.Finalizer ||
+				current.Status.ObservedAttachmentID != a.Spec.AttachmentID || len(backend.hosts) != 1 || backend.hosts[0] != a.Spec.HostNQN {
+				t.Fatalf("reservation=%v attachment=%v hosts=%v err=%v", stored.Annotations, current, backend.hosts, err)
+			}
+		})
+	}
+}
+
+type replaceAfterDelete struct {
+	client.Client
+	replacement *storagev1alpha1.NVMeVolumeAttachment
+	t           *testing.T
+}
+
+func (c replaceAfterDelete) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	pre := (&client.DeleteOptions{}).ApplyOptions(opts).Preconditions
+	if pre == nil || pre.UID == nil || *pre.UID != obj.GetUID() || pre.ResourceVersion == nil || *pre.ResourceVersion != obj.GetResourceVersion() {
+		c.t.Fatal("agent cleanup omitted attachment preconditions")
+	}
+	if err := c.Client.Delete(ctx, obj, opts...); err != nil {
+		return err
+	}
+	return c.Create(ctx, c.replacement)
+}
+
+func TestF31AgentPreservesReplacement(t *testing.T) {
+	ctx := t.Context()
+	part, old := f31Objects()
+	next := old.DeepCopy()
+	next.UID = "replacement-uid"
+	next.Finalizers = []string{attachmentidentity.Finalizer}
+	// Deliberately reuse AttachmentID to independently exercise the UID check.
+	c := newPartitionManagerClient(t, part, old)
+	manager := &PartitionManager{Client: replaceAfterDelete{Client: c, replacement: next, t: t}}
+	if err := manager.releaseAttachmentAfterUnexport(ctx, part); err == nil {
+		t.Fatal("cleanup continued against replacement")
+	}
+	if err := manager.setAttachmentCondition(ctx, old, metav1.ConditionTrue, "Stale", "late grant"); err == nil {
+		t.Fatal("stale status write accepted")
+	}
+	current, err := manager.attachmentForPartition(ctx, part)
+	if err != nil || current == nil || current.UID != next.UID || current.ResourceVersion != next.ResourceVersion ||
+		len(current.Finalizers) != 1 || current.Status.ObservedAttachmentID != "" || current.DeletionTimestamp != nil {
+		t.Fatalf("replacement changed: %v, %v", current, err)
+	}
+}

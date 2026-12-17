@@ -50,6 +50,17 @@ func (c *immediatelyExportingClient) Create(ctx context.Context, obj client.Obje
 		if err := c.Get(ctx, key, &stored); err != nil {
 			return err
 		}
+		var part storagev1alpha1.NVMePartition
+		if err := c.Get(ctx, client.ObjectKey{Namespace: stored.Namespace, Name: stored.Spec.VolumeRef.Name}, &part); err != nil {
+			return err
+		}
+		if err := attachmentidentity.Reserve(ctx, c.Client, &part, &stored); err != nil {
+			return err
+		}
+		stored.Finalizers = []string{attachmentidentity.Finalizer}
+		if err := c.Update(ctx, &stored); err != nil {
+			return err
+		}
 		stored.Status.ObservedAttachmentID = stored.Spec.AttachmentID
 		meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
 			Type: attachmentidentity.AccessReadyCondition, Status: metav1.ConditionTrue,
@@ -82,13 +93,20 @@ func (c *immediatelyExportingClient) Create(ctx context.Context, obj client.Obje
 }
 
 func (c *immediatelyExportingClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
-	if _, ok := obj.(*storagev1alpha1.NVMeVolumeAttachment); ok && len(obj.GetFinalizers()) != 0 {
-		obj.SetFinalizers(nil)
-		if err := c.Update(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
-			return err
+	if err := c.Client.Delete(ctx, obj, opts...); err != nil {
+		return err
+	}
+	if _, ok := obj.(*storagev1alpha1.NVMeVolumeAttachment); ok {
+		var deleting storagev1alpha1.NVMeVolumeAttachment
+		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), &deleting); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if deleting.UID == obj.GetUID() && !deleting.DeletionTimestamp.IsZero() {
+			deleting.Finalizers = nil
+			return client.IgnoreNotFound(c.Update(ctx, &deleting))
 		}
 	}
-	return c.Client.Delete(ctx, obj, opts...)
+	return nil
 }
 
 func newControllerTestServer(t *testing.T) (*ControllerServer, client.Client) {

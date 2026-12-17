@@ -1,5 +1,29 @@
 # Linux validation handoff for P0-01 through P0-03
 
+**P0-05 follow-up on 2026-12-17.** Local changes based on P0-04 commit
+`81e8460` passed Linux host tests, envtest, race checks, lint and Go builds.
+Before the fix, the fake API accepted both stale deletes. The replacement
+partition disappeared and unpublish timed out waiting for the replacement
+attachment. The table shows a subsequent Kubernetes 1.35 envtest run using
+two clients. Each delete carried the original UID and resource version.
+UIDs are abbreviated. The test re-read survivors and checked their UIDs,
+versions and deletion timestamps.
+
+| Case | Original UID / version | Competing write UID / version | Outcome |
+|---|---|---|---|
+| F30 partition | badb136b / 219 | 40bd5802 / 221 | UID conflict, replacement unchanged |
+| F30 legacy | 2ad4a13f / 223 | f763b2c8 / 225 | UID conflict, replacement unchanged |
+| F31 unpublish | 55832e30 / 228 | d18891d0 / 230 | UID conflict, old request completed |
+| F31 empty node | c6f032ac / 233 | badc8f93 / 235 | UID conflict, replacement unchanged |
+| F31 forced revoke | e9a4adee / 238 | 2461f73a / 240 | UID conflict, no takeover |
+| F31 annotation withdrawn | f8a59d4d / 243 | f8a59d4d / 244 | Version conflict, permission revoked |
+| F30 grant first | 3e3b9ec9 / 246 | 3e3b9ec9 / 248 | Version conflict, retry refused while attached |
+| F30 delete first | 9bf44bb0 / 250 | Pending attachment created | Delete succeeded, reservation returned NotFound |
+
+Follow the [conditional deletion checks](../content/local-testing.md#p0-05-conditional-deletion-checks)
+for reproduction and pending lab coverage. No cluster or Docker container
+was used for P0-05.
+
 **Update on 2026-12-17 — P0-04 implemented locally, lab validation pending.** The working tree based on `eb2d7b3b56ad99540e305de4e841fec9d0d2d62a` passed native Linux amd64 builds, lint, host tests, envtest and the race suite with Go 1.26.8. The original F28 regression failed with `NSID 2 accepted: <nil>`. The new tests use simulated RPC responses and fake sysfs. See the [F28 lab checks](../content/local-testing.md#p0-04-exact-export-identity-checks) before sign-off.
 
 One isolated container using `kampia99/distort:0.5.0` (digest `sha256:994fe401cac93e5be11166726c4e6ff2f7cd3e3e9d9fe20f624cc955bf9c37e4`) confirmed the SPDK 26.01 headers and the CLI option `nvmf_subsystem_add_ns -n NSID`. The shipped `nvmf_tgt` exited with an illegal instruction on both `--version` and memory-only startup. No live RPC fixtures were captured. Check target compatibility on the lab CPU before deployment. This release image predates the working tree. All hardware gates below remain open.

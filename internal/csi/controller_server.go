@@ -211,23 +211,19 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	// Wait for the partition to be Exported
 	// The Mgmt-Controller schedules it -> The Agent slices and exports it.
 	klog.InfoS("Waiting for NVMePartition export", "name", name, "namespace", ns)
-	err = cs.waitForPartitionReady(ctx, name, ns)
-	if err != nil {
-		return nil, status.Errorf(codes.DeadlineExceeded, "partition failed to become ready: %v", err)
+	if partition.UID == "" || partition.Spec.RequestFingerprint != requestFingerprint || !partition.DeletionTimestamp.IsZero() {
+		return nil, status.Error(codes.Aborted, "Partition changed or is being deleted")
 	}
-
-	// Fetch the updated partition with NQN and Portal IPs
-	err = cs.k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, partition)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to get final partition status: %v", err)
+	if err := cs.waitForPartitionReady(ctx, partition); err != nil {
+		return nil, err
 	}
-	volumeID := partition.Status.VolumeID
-	if volumeID == "" {
-		identity, identityErr := volumeidentity.New(partition.Namespace, partition.Name, partition.UID)
-		if identityErr != nil {
-			return nil, status.Errorf(codes.Internal, "failed to derive partition identity: %v", identityErr)
-		}
-		volumeID = identity.VolumeHandle
+	identity, err := volumeidentity.New(partition.Namespace, partition.Name, partition.UID)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "Invalid partition identity: %v", err)
+	}
+	volumeID := identity.VolumeHandle
+	if partition.Status.VolumeID != "" && partition.Status.VolumeID != volumeID {
+		return nil, status.Error(codes.Aborted, "Exported volume handle does not match the created partition")
 	}
 	allocatedBytes := partition.Status.AllocatedCapacity.Value()
 	if allocatedBytes == 0 {
@@ -400,9 +396,24 @@ func (cs *ControllerServer) deletePartitionAndWait(ctx context.Context, partitio
 	} else if !apierrors.IsNotFound(err) {
 		return status.Errorf(codes.Internal, "failed to check volume attachment: %v", err)
 	}
-	if err := cs.k8sClient.Delete(ctx, partition); err != nil && client.IgnoreNotFound(err) != nil {
-		klog.ErrorS(err, "Failed to delete NVMePartition", "partition", key)
-		return status.Errorf(codes.Internal, "failed to delete partition: %v", err)
+	// The agent writes the attachment UID to this partition before granting
+	// access. A grant racing our absence check invalidates this exact version.
+	if partition.UID == "" || partition.ResourceVersion == "" {
+		return status.Error(codes.FailedPrecondition, "Missing partition identity")
+	}
+	if partition.DeletionTimestamp.IsZero() {
+		err := cs.k8sClient.Delete(ctx, partition, client.Preconditions{UID: &partition.UID, ResourceVersion: &partition.ResourceVersion})
+		if apierrors.IsConflict(err) {
+			var current storagev1alpha1.NVMePartition
+			readErr := cs.k8sClient.Get(ctx, key, &current)
+			if apierrors.IsNotFound(readErr) || (readErr == nil && current.UID != partition.UID) {
+				return nil
+			}
+			return status.Error(codes.Aborted, "Partition changed during deletion, retry with current attachment state")
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return status.Errorf(codes.Internal, "Failed to delete partition: %v", err)
+		}
 	}
 	if err := cs.waitForPartitionDeleted(ctx, key, partition.UID); err != nil {
 		switch {
@@ -475,7 +486,10 @@ func (cs *ControllerServer) deleteLegacyVolume(ctx context.Context, volumeID str
 		if externalID == "" {
 			externalID, _ = volumeidentity.ExternalIDFromNQN(partition.Status.NQN)
 		}
-		if externalID == "" || externalID == volumeID {
+		if externalID == "" {
+			return nil, status.Errorf(codes.FailedPrecondition, "Cannot verify legacy identity for %s/%s", partition.Namespace, partition.Name)
+		}
+		if externalID == volumeID {
 			matches = append(matches, partition)
 		}
 	}
@@ -492,7 +506,7 @@ func (cs *ControllerServer) deleteLegacyVolume(ctx context.Context, volumeID str
 	return &csi.DeleteVolumeResponse{}, nil
 }
 
-func (cs *ControllerServer) waitForPartitionReady(ctx context.Context, name, namespace string) error {
+func (cs *ControllerServer) waitForPartitionReady(ctx context.Context, expected *storagev1alpha1.NVMePartition) error {
 	pollInterval := cs.partitionReadyPollInterval
 	if pollInterval <= 0 {
 		pollInterval = 5 * time.Second
@@ -508,23 +522,35 @@ func (cs *ControllerServer) waitForPartitionReady(ctx context.Context, name, nam
 	defer ticker.Stop()
 
 	for {
+		var current storagev1alpha1.NVMePartition
+		err := cs.k8sClient.Get(ctx, client.ObjectKeyFromObject(expected), &current)
+		if apierrors.IsNotFound(err) || (err == nil && !samePartition(expected, &current)) {
+			return status.Error(codes.Aborted, "Partition disappeared, changed or is being deleted")
+		}
+		if err != nil {
+			return status.Errorf(codes.Internal, "Read partition: %v", err)
+		}
+		switch current.Status.State {
+		case storagev1alpha1.NVMePartitionStateExported:
+			// Return this verified snapshot. Another GET could follow a reused name.
+			*expected = current
+			return nil
+		case storagev1alpha1.NVMePartitionStateFailed:
+			return status.Error(codes.Aborted, "Partition creation failed")
+		}
 		select {
 		case <-timeout.C:
-			return fmt.Errorf("timeout waiting for NVMePartition %s", name)
+			return status.Errorf(codes.DeadlineExceeded, "Timeout waiting for NVMePartition %s", expected.Name)
 		case <-ctx.Done():
-			return ctx.Err()
+			return status.FromContextError(ctx.Err()).Err()
 		case <-ticker.C:
-			var p storagev1alpha1.NVMePartition
-			if err := cs.k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, &p); err == nil {
-				if p.Status.State == storagev1alpha1.NVMePartitionStateExported {
-					return nil // Ready
-				}
-				if p.Status.State == storagev1alpha1.NVMePartitionStateFailed {
-					return fmt.Errorf("partition creation failed")
-				}
-			}
 		}
 	}
+}
+
+func samePartition(expected, current *storagev1alpha1.NVMePartition) bool {
+	return current.UID == expected.UID && current.DeletionTimestamp.IsZero() &&
+		current.Spec.RequestFingerprint == expected.Spec.RequestFingerprint
 }
 
 // ControllerGetCapabilities declares our supported lifecycle capabilities.

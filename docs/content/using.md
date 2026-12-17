@@ -253,6 +253,31 @@ Preserve the reservation while correcting the failure. Once the API records
 completion, recovery and remounts preserve the volume. Deleting a PVC alone
 does not sanitize a device for disposal.
 
+### Upgrading conditional deletion
+
+Pause provisioning, attachment changes and deletion during the upgrade.
+Upgrade the provider agents before the CSI controller and resume only
+when both components have been updated. Older controllers can still issue
+unconditional deletes. Older agents cannot finalize new pending requests.
+Before a downgrade, drain pending attachments and quiesce these operations
+again. No CRD changes are required.
+
+New attachments carry the partition request fingerprint. The agent records
+the attachment UID on the partition, installs the attachment fencing
+finalizer and verifies both objects before granting access. Older, already
+finalized attachments remain supported. The partition annotation
+`storage.distort.io/granted-attachment-uid` can outlive a detach. It records
+the last reservation. Check the live attachment and its `AccessReady`
+condition for current access. Never edit the reservation or remove the
+fencing finalizer to bypass a conflict.
+
+A concurrent change can cause CSI to return `Aborted`. Retry against the
+current owner. A legacy name-only delete requires one unambiguous partition
+with matching persisted backend identity. Investigate missing identity
+before cleanup. CSI unpublish has no attachment ID in its request. An
+empty node ID applies to the owner observed at the first read, even if a
+previous owner has already gone.
+
 ## Dynamic Storage Provisioning
 
 Once hardware claims are active, developers can request volume allocations using standard Kubernetes StorageClasses and PVCs.

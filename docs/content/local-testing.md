@@ -414,6 +414,32 @@ following observations before interruption and after remount.
    subsystem deletion. On an ambiguous consumer mapping, confirm no
    filesystem probe, format or mount ran.
 
+## P0-05 conditional deletion checks
+
+Run `make test` and `make test-race` on the host. For a verbose trace with
+independent clients against a temporary API server and etcd, use the
+envtest binaries installed by Make.
+
+```bash
+KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)" \
+  go test -count=1 -race -v ./internal/csi ./internal/agent \
+  -run '^Test(F30|F31|ControllerAttachment|ControllerUnpublish|VolumeIdentityAndDeletion|DeleteVolume|LegacyDeleteVolume)'
+```
+
+Confirm that `TestF30F31ConditionalDelete/envtest` ran. Without the assets
+variable, that subtest skips. Compare the original UID and resource version
+in each delete with the competing write and the survivor. Withdrawing
+force-detach must prevent takeover even when the UID stays the same.
+If the grant wins, deletion must conflict. If deletion wins, the agent must
+fail to reserve the partition. Inspect the replacement's finalizers and
+status and verify that the old attachment waiter finishes.
+
+Envtest does not exercise owner garbage collection, sidecars or storage
+hardware. In the guarded lab, repeat F4 and the attachment fencing exercise
+on disposable volumes. Check that pending attachments without grants are
+collected after partition deletion, that no new ACL appears on a terminating
+volume and that a replacement retains its data and host access.
+
 ## Manual end-to-end test
 
 This exercise claims a discovered device, dynamically provisions a volume, writes data, recreates the consumer Pod, and verifies persistence. It uses the kernel target backend; replace `kernel` with `spdk` only after resetting the lab because a physical controller cannot safely switch backends while allocations exist.

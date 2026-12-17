@@ -92,16 +92,20 @@ func (p *PartitionManager) attachmentForPartition(ctx context.Context, partition
 	return &attachment, nil
 }
 
-func (p *PartitionManager) setAttachmentCondition(ctx context.Context, key types.NamespacedName, attachmentID string,
+func (p *PartitionManager) setAttachmentCondition(ctx context.Context, expected *storagev1alpha1.NVMeVolumeAttachment,
 	conditionStatus metav1.ConditionStatus, reason, message string,
 ) error {
 	var latest storagev1alpha1.NVMeVolumeAttachment
-	if err := p.reader().Get(ctx, key, &latest); err != nil {
+	if err := p.reader().Get(ctx, client.ObjectKeyFromObject(expected), &latest); err != nil {
 		return client.IgnoreNotFound(err)
+	}
+	if latest.UID != expected.UID || latest.Spec != expected.Spec || !latest.DeletionTimestamp.IsZero() ||
+		(conditionStatus == metav1.ConditionTrue && !controllerutil.ContainsFinalizer(&latest, attachmentidentity.Finalizer)) {
+		return fmt.Errorf("attachment changed before status update")
 	}
 	base := latest.DeepCopy()
 	if conditionStatus == metav1.ConditionTrue {
-		latest.Status.ObservedAttachmentID = attachmentID
+		latest.Status.ObservedAttachmentID = expected.Spec.AttachmentID
 	} else {
 		latest.Status.ObservedAttachmentID = ""
 	}
@@ -112,19 +116,67 @@ func (p *PartitionManager) setAttachmentCondition(ctx context.Context, key types
 		Reason:             reason,
 		Message:            message,
 	})
-	return p.Status().Patch(ctx, &latest, client.MergeFrom(base))
+	return p.Status().Patch(ctx, &latest, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
-func authorizedHost(partition *storagev1alpha1.NVMePartition, attachment *storagev1alpha1.NVMeVolumeAttachment) string {
-	desiredHost := ""
-	validAttachment := attachment != nil && attachment.DeletionTimestamp.IsZero() &&
-		controllerutil.ContainsFinalizer(attachment, attachmentidentity.Finalizer) &&
-		attachment.Spec.VolumeRef.Name == partition.Name && attachment.Spec.VolumeRef.UID == string(partition.UID) &&
-		attachment.Spec.HostNQN == attachmentidentity.HostNQN(attachment.Spec.NodeID)
-	if validAttachment {
-		desiredHost = attachment.Spec.HostNQN
+func validAttachmentRef(part *storagev1alpha1.NVMePartition, a *storagev1alpha1.NVMeVolumeAttachment) bool {
+	return a.UID != "" && a.Spec.AttachmentID != "" && a.Spec.VolumeRef.Name == part.Name && a.Spec.VolumeRef.UID == string(part.UID)
+}
+
+func authorizedHost(part *storagev1alpha1.NVMePartition, a *storagev1alpha1.NVMeVolumeAttachment) string {
+	if a == nil || !a.DeletionTimestamp.IsZero() || !validAttachmentRef(part, a) ||
+		a.Spec.HostNQN != attachmentidentity.HostNQN(a.Spec.NodeID) {
+		return ""
 	}
-	return desiredHost
+	fingerprint, present := a.Annotations[attachmentidentity.FingerprintAnnotation]
+	// Existing attachments from older CSI controllers already have the
+	// fencing finalizer. Pending requests must carry the original fingerprint.
+	if present && fingerprint != part.Spec.RequestFingerprint || !present && !controllerutil.ContainsFinalizer(a, attachmentidentity.Finalizer) {
+		return ""
+	}
+	return a.Spec.HostNQN
+}
+
+// reserveAccess serializes a new grant against CSI's conditional delete.
+// The attachment already exists, so a delete that observed its absence must
+// have read an older partition version. Whichever write loses must retry.
+func (p *PartitionManager) reserveAccess(ctx context.Context, part *storagev1alpha1.NVMePartition, a *storagev1alpha1.NVMeVolumeAttachment) error {
+	var live storagev1alpha1.NVMePartition
+	if err := p.reader().Get(ctx, client.ObjectKeyFromObject(part), &live); err != nil {
+		return err
+	}
+	if live.UID != part.UID || live.Generation != part.Generation || !live.DeletionTimestamp.IsZero() ||
+		live.Spec.RequestFingerprint != part.Spec.RequestFingerprint || !sameAllocation(live.Status, part.Status) ||
+		live.Status.State != storagev1alpha1.NVMePartitionStateExported {
+		return fmt.Errorf("partition changed before attachment grant")
+	}
+	if err := attachmentidentity.Reserve(ctx, p.Client, &live, a); err != nil {
+		return err
+	}
+	if !controllerutil.ContainsFinalizer(a, attachmentidentity.Finalizer) {
+		base := a.DeepCopy()
+		controllerutil.AddFinalizer(a, attachmentidentity.Finalizer)
+		if err := p.Patch(ctx, a, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+	}
+	current, err := p.attachmentForPartition(ctx, part)
+	if err != nil {
+		return err
+	}
+	if current == nil || current.UID != a.UID || current.Spec != a.Spec || authorizedHost(part, current) == "" ||
+		!controllerutil.ContainsFinalizer(current, attachmentidentity.Finalizer) {
+		return fmt.Errorf("attachment changed before host grant")
+	}
+	var confirmed storagev1alpha1.NVMePartition
+	if err := p.reader().Get(ctx, client.ObjectKeyFromObject(part), &confirmed); err != nil {
+		return err
+	}
+	if confirmed.UID != part.UID || confirmed.ResourceVersion != live.ResourceVersion || !confirmed.DeletionTimestamp.IsZero() ||
+		confirmed.Annotations[attachmentidentity.GrantAnnotation] != string(a.UID) {
+		return fmt.Errorf("partition reservation changed before host grant")
+	}
+	return nil
 }
 
 // Scope SPDK checks to the durable allocation and the currently authorized
@@ -140,7 +192,9 @@ func (p *PartitionManager) exportBackend(ctx context.Context, backend plugins.Ta
 		if err != nil {
 			return nil, err
 		}
-		host = authorizedHost(part, attachment)
+		if attachment != nil && controllerutil.ContainsFinalizer(attachment, attachmentidentity.Finalizer) {
+			host = authorizedHost(part, attachment)
+		}
 	}
 	return spdk.ForAllocation(backendVolumeIdentity(part.Status), ip, port, host), nil
 }
@@ -150,10 +204,18 @@ func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partit
 	if err != nil {
 		return err
 	}
+	if attachment != nil && !validAttachmentRef(partition, attachment) {
+		return fmt.Errorf("attachment does not belong to partition")
+	}
 	desiredHost := authorizedHost(partition, attachment)
+	if desiredHost != "" {
+		if err := p.reserveAccess(ctx, partition, attachment); err != nil {
+			return err
+		}
+	}
 	if err := backend.ReconcileHostAccess(ctx, partition.Status.NQN, desiredHost); err != nil {
 		if attachment != nil && attachment.DeletionTimestamp.IsZero() {
-			_ = p.setAttachmentCondition(ctx, client.ObjectKeyFromObject(attachment), attachment.Spec.AttachmentID,
+			_ = p.setAttachmentCondition(ctx, attachment,
 				metav1.ConditionFalse, "TargetAccessFailed", err.Error())
 		}
 		return err
@@ -165,15 +227,15 @@ func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partit
 		if controllerutil.ContainsFinalizer(attachment, attachmentidentity.Finalizer) {
 			base := attachment.DeepCopy()
 			controllerutil.RemoveFinalizer(attachment, attachmentidentity.Finalizer)
-			return p.Patch(ctx, attachment, client.MergeFrom(base))
+			return p.Patch(ctx, attachment, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 		}
 		return nil
 	}
 	if desiredHost == "" {
-		return p.setAttachmentCondition(ctx, client.ObjectKeyFromObject(attachment), attachment.Spec.AttachmentID,
+		return p.setAttachmentCondition(ctx, attachment,
 			metav1.ConditionFalse, "AttachmentIdentityInvalid", "Attachment volume or host identity does not match the partition")
 	}
-	return p.setAttachmentCondition(ctx, client.ObjectKeyFromObject(attachment), attachment.Spec.AttachmentID,
+	return p.setAttachmentCondition(ctx, attachment,
 		metav1.ConditionTrue, "TargetAccessAuthorized", "Provider target exclusively authorizes the attached node host NQN")
 }
 
@@ -182,18 +244,27 @@ func (p *PartitionManager) releaseAttachmentAfterUnexport(ctx context.Context, p
 	if err != nil || attachment == nil {
 		return err
 	}
+	if !validAttachmentRef(partition, attachment) {
+		return fmt.Errorf("attachment does not belong to terminating partition")
+	}
 	if attachment.DeletionTimestamp.IsZero() {
-		if err := p.Delete(ctx, attachment); err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
-		if err := p.reader().Get(ctx, client.ObjectKeyFromObject(attachment), attachment); err != nil {
+		err := p.Delete(ctx, attachment, client.Preconditions{UID: &attachment.UID, ResourceVersion: &attachment.ResourceVersion})
+		if err != nil {
 			return client.IgnoreNotFound(err)
 		}
+		current, err := p.attachmentForPartition(ctx, partition)
+		if err != nil || current == nil {
+			return err
+		}
+		if current.UID != attachment.UID || current.Spec != attachment.Spec || current.DeletionTimestamp.IsZero() {
+			return fmt.Errorf("attachment changed during teardown")
+		}
+		attachment = current
 	}
 	if controllerutil.ContainsFinalizer(attachment, attachmentidentity.Finalizer) {
 		base := attachment.DeepCopy()
 		controllerutil.RemoveFinalizer(attachment, attachmentidentity.Finalizer)
-		return p.Patch(ctx, attachment, client.MergeFrom(base))
+		return p.Patch(ctx, attachment, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 	}
 	return nil
 }
