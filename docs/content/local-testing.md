@@ -381,6 +381,39 @@ status changes, target state, host access, storage identities and timestamps.
    on a clean lab as well. A successful remount alone does not establish
    that the original bytes were cleared before formatting.
 
+## P0-04 exact export identity checks
+
+Run the F28 host regressions without a cluster or physical devices.
+
+```bash
+go test -count=1 -race -run '^TestF28' ./internal/agent/plugins ./internal/csi
+```
+
+The tests simulate RPC failures and lost replies, record target mutations
+and construct Linux namespace layouts in temporary directories. A missing
+listener can be restored on a verified namespace with access disabled.
+An empty subsystem left after interrupted creation requires operator review.
+Do not delete a conflicting subsystem to make the check pass.
+
+For live evidence, use only the guarded three-node lab. Repeat the
+[F27 recovery exercise](#p0-02-allocation-recovery-checks) and retain the
+following observations before interruption and after remount.
+
+1. On the provider, capture redacted SPDK 26.01 `nvmf_get_subsystems`,
+   `bdev_get_bdevs` and `bdev_lvol_get_lvstores` results. Match the partition's
+   NQN, lvol UUID, store UUID, base bdev and capacity. Require one namespace
+   at NSID 1, one expected RDMA listener and only the attached host.
+2. On each backend's consumer, compare `nvme list-subsys -o json` with
+   `/sys/class/nvme/<controller>/subsysnqn`. Follow the block device's
+   `device` link to that controller or the subsystem containing it. Verify
+   `/sys/class/block/<device>/nsid` is 1 and compare `dev` with the mounted
+   device's major and minor numbers. Retain the filesystem UUID and hashes.
+3. Use a separate disposable SPDK fixture with no consumer for NSID 2,
+   an extra namespace and a conflicting listener. Record RPC traces and
+   attachment status. Require refusal before host authorization, with no
+   subsystem deletion. On an ambiguous consumer mapping, confirm no
+   filesystem probe, format or mount ran.
+
 ## Manual end-to-end test
 
 This exercise claims a discovered device, dynamically provisions a volume, writes data, recreates the consumer Pod, and verifies persistence. It uses the kernel target backend; replace `kernel` with `spdk` only after resetting the lab because a physical controller cannot safely switch backends while allocations exist.

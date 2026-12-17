@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,7 +22,18 @@ import (
 	"distort/internal/storageoptions"
 )
 
-type SPDKBackend struct{}
+// The registry holds an unbound backend. Each reconciliation gets its own
+// immutable copy so concurrent exports never share allocation credentials.
+type SPDKBackend struct {
+	id             VolumeIdentity
+	portalIP       string
+	portalPort     int
+	authorizedHost string
+}
+
+func (s *SPDKBackend) ForAllocation(id VolumeIdentity, ip string, port int, host string) *SPDKBackend {
+	return &SPDKBackend{id: id, portalIP: ip, portalPort: port, authorizedHost: host}
+}
 
 // ErrBindingUncertain means the operation may have changed the driver or
 // attached a controller. Require inspection before attempting another bind.
@@ -356,8 +368,13 @@ func spdkNVMfTransportArgs() ([]string, error) {
 }
 
 type spdkSubsystem struct {
-	NQN        string `json:"nqn"`
+	NQN          string `json:"nqn"`
+	AllowAnyHost *bool  `json:"allow_any_host"`
+	Hosts        []struct {
+		NQN string `json:"nqn"`
+	} `json:"hosts"`
 	Namespaces []struct {
+		NSID     uint32 `json:"nsid"`
 		Name     string `json:"name"`
 		BdevName string `json:"bdev_name"`
 	} `json:"namespaces"`
@@ -368,210 +385,211 @@ type spdkSubsystem struct {
 	} `json:"listen_addresses"`
 }
 
-func spdkBdevIdentities(ctx context.Context, blockPath string) (map[string]struct{}, bool, error) {
-	var bdevs []struct {
-		Name    string   `json:"name"`
-		UUID    string   `json:"uuid"`
-		Aliases []string `json:"aliases"`
-	}
-	if err := CallSPDKRPCContext(ctx, "bdev_get_bdevs", &bdevs, "-b", blockPath); err != nil {
-		return nil, false, fmt.Errorf("resolve SPDK backing bdev %s: %w", blockPath, err)
-	}
-	if len(bdevs) == 0 {
-		return nil, false, nil
-	}
-	identities := map[string]struct{}{blockPath: {}}
-	for _, bdev := range bdevs {
-		identities[bdev.Name] = struct{}{}
-		identities[bdev.UUID] = struct{}{}
-		for _, alias := range bdev.Aliases {
-			identities[alias] = struct{}{}
-		}
-	}
-	delete(identities, "")
-	return identities, true, nil
+func (sub *spdkSubsystem) permitsOnly(host string) bool {
+	return !*sub.AllowAnyHost && ((host == "" && len(sub.Hosts) == 0) ||
+		(host != "" && len(sub.Hosts) == 1 && sub.Hosts[0].NQN == host))
 }
 
-func (s *SPDKBackend) findSubsystem(ctx context.Context, nqn string) (*spdkSubsystem, error) {
+func findSubsystem(ctx context.Context, nqn string) (*spdkSubsystem, error) {
 	var subsystems []spdkSubsystem
 	if err := CallSPDKRPCContext(ctx, "nvmf_get_subsystems", &subsystems); err != nil {
 		return nil, err
 	}
-	for i := range subsystems {
-		if subsystems[i].NQN == nqn {
-			return &subsystems[i], nil
-		}
+	if subsystems == nil {
+		return nil, fmt.Errorf("missing SPDK subsystem inventory")
 	}
-	return nil, nil
+	var found *spdkSubsystem
+	for i := range subsystems {
+		sub := &subsystems[i]
+		if sub.NQN == "" {
+			return nil, fmt.Errorf("missing SPDK subsystem NQN")
+		}
+		if sub.NQN != nqn {
+			continue
+		}
+		if found != nil {
+			return nil, fmt.Errorf("ambiguous SPDK subsystem %s", nqn)
+		}
+		if sub.AllowAnyHost == nil || sub.Hosts == nil || sub.Namespaces == nil || sub.ListenAddresses == nil {
+			return nil, fmt.Errorf("incomplete SPDK subsystem %s", nqn)
+		}
+		for _, host := range sub.Hosts {
+			if host.NQN == "" {
+				return nil, fmt.Errorf("missing host identity for %s", nqn)
+			}
+		}
+		found = sub
+	}
+	return found, nil
 }
 
-type spdkExportState uint8
-
-const (
-	spdkExportHealthy spdkExportState = iota
-	spdkExportMissing
-	spdkExportMismatch
-	spdkExportObservationUnavailable
+var (
+	errSubsystemMissing = errors.New("SPDK subsystem missing")
+	errListenerMissing  = errors.New("SPDK listener missing")
+	// ErrHostPolicy requires a fresh attachment lookup and ACL reconciliation,
+	// never subsystem replacement.
+	ErrHostPolicy = errors.New("SPDK host access requires verification")
 )
 
-type spdkExportInspection struct {
-	state  spdkExportState
-	detail error
+func verifyExportBdev(ctx context.Context, id VolumeIdentity) error {
+	bdevs, err := listSPDKBdevs(ctx)
+	if err != nil {
+		return &ExportObservationError{Err: err}
+	}
+	for _, candidate := range bdevs {
+		if candidate.Name == "" {
+			return &ExportObservationError{Err: fmt.Errorf("SPDK bdev inventory contains an unnamed entry")}
+		}
+		if slices.Contains(candidate.Aliases, id.VolumeUUID) {
+			return fmt.Errorf("SPDK lvol UUID %s is also an alias", id.VolumeUUID)
+		}
+	}
+	b, err := findCreatedLvol(bdevs, id.BackendVolumeID, id.VolumeUUID)
+	if err != nil {
+		return err
+	}
+	lvol := b.DriverSpecific.Lvol
+	size, err := spdkBdevCapacity(b)
+	if err != nil || size != id.CapacityBytes || b.UUID != id.VolumeUUID || b.Name != id.VolumeUUID ||
+		!slices.Contains(b.Aliases, id.BackendVolumeID) || lvol == nil || lvol.LvolStoreUUID != id.VolumeStoreUUID || lvol.BaseBdev != id.BaseBdev {
+		return fmt.Errorf("SPDK bdev does not match recorded allocation %s", id.BackendVolumeID)
+	}
+	return nil
 }
 
-func (s *SPDKBackend) inspectExport(ctx context.Context, nqn, blockPath, portalIP string, portalPort int, options map[string]string) spdkExportInspection {
+// inspectExport checks the full inventory even before creating a missing
+// subsystem. A filtered alias lookup cannot detect a second claimant.
+func (s *SPDKBackend) inspectExport(ctx context.Context, nqn string) (*spdkSubsystem, error) {
+	id := s.id
+	if err := id.ValidateAllocation(true, id.VolumeName, id.CapacityBytes); err != nil {
+		return nil, err
+	}
+	if nqn != volumeidentity.NQN(id.VolumeName) || s.portalIP == "" || s.portalPort <= 0 || s.portalPort > 65535 {
+		return nil, fmt.Errorf("invalid SPDK export identity for %s", nqn)
+	}
+	sub, err := findSubsystem(ctx, nqn)
+	if err != nil {
+		return nil, &ExportObservationError{Err: err}
+	}
+	if err := verifyExportBdev(ctx, id); err != nil {
+		return nil, err
+	}
+	if sub == nil {
+		return nil, errSubsystemMissing
+	}
+	if len(sub.Namespaces) != 1 {
+		return nil, fmt.Errorf("SPDK subsystem %s must expose exactly one namespace", nqn)
+	}
+	ns := sub.Namespaces[0]
+	if ns.NSID != 1 || ns.BdevName != id.VolumeUUID || (ns.Name != "" && ns.Name != id.VolumeUUID) {
+		return nil, fmt.Errorf("SPDK subsystem %s must map NSID 1 to %s", nqn, id.VolumeUUID)
+	}
+	if len(sub.ListenAddresses) == 0 && sub.permitsOnly("") {
+		return nil, errListenerMissing
+	}
+	if len(sub.ListenAddresses) != 1 {
+		return nil, fmt.Errorf("expected a single RDMA listener for %s", nqn)
+	}
+	listener := sub.ListenAddresses[0]
+	if !strings.EqualFold(listener.Trtype, "RDMA") || listener.Traddr != s.portalIP || listener.Trsvcid != strconv.Itoa(s.portalPort) {
+		return nil, fmt.Errorf("unexpected SPDK listener for %s", nqn)
+	}
+	return sub, nil
+}
+
+func (s *SPDKBackend) checkTarget(ctx context.Context, nqn, blockPath, ip string, port int, options map[string]string) (*spdkSubsystem, error) {
+	if blockPath != s.id.BackendVolumeID || ip != s.portalIP || port != s.portalPort {
+		return nil, fmt.Errorf("SPDK target does not match allocation")
+	}
 	if err := EnsureSPDKRunning(ctx, options[storageoptions.SPDKCoreMaskOption]); err != nil {
-		return spdkExportInspection{state: spdkExportObservationUnavailable, detail: err}
+		return nil, &ExportObservationError{Err: err}
 	}
-	subsystem, err := s.findSubsystem(ctx, nqn)
-	if err != nil {
-		return spdkExportInspection{state: spdkExportObservationUnavailable, detail: fmt.Errorf("list SPDK subsystems: %w", err)}
-	}
-	if subsystem == nil {
-		return spdkExportInspection{state: spdkExportMissing, detail: fmt.Errorf("SPDK subsystem %s is missing", nqn)}
-	}
-	bdevIdentities, found, err := spdkBdevIdentities(ctx, blockPath)
-	if err != nil {
-		return spdkExportInspection{state: spdkExportObservationUnavailable, detail: err}
-	}
-	if !found {
-		return spdkExportInspection{state: spdkExportMismatch, detail: fmt.Errorf("SPDK backing bdev %s is missing", blockPath)}
-	}
-	namespaceMatches := false
-	for _, namespace := range subsystem.Namespaces {
-		_, nameMatches := bdevIdentities[namespace.Name]
-		_, bdevNameMatches := bdevIdentities[namespace.BdevName]
-		if nameMatches || bdevNameMatches {
-			namespaceMatches = true
-			break
-		}
-	}
-	if !namespaceMatches {
-		return spdkExportInspection{state: spdkExportMismatch, detail: fmt.Errorf("SPDK subsystem %s does not use backing bdev %s", nqn, blockPath)}
-	}
-	listenerMatches := false
-	for _, listener := range subsystem.ListenAddresses {
-		if strings.EqualFold(listener.Trtype, "RDMA") && listener.Traddr == portalIP && listener.Trsvcid == strconv.Itoa(portalPort) {
-			listenerMatches = true
-			break
-		}
-	}
-	if !listenerMatches {
-		return spdkExportInspection{state: spdkExportMismatch, detail: fmt.Errorf("SPDK subsystem %s has no RDMA listener on %s:%d", nqn, portalIP, portalPort)}
-	}
-	return spdkExportInspection{state: spdkExportHealthy}
+	return s.inspectExport(ctx, nqn)
 }
 
-// CheckExport verifies the subsystem namespace, listener, and backing bdev.
-// Observation failures are typed so reconciliation can retry without mutation.
-func (s *SPDKBackend) CheckExport(ctx context.Context, nqn, blockPath, portalIP string, portalPort int, options map[string]string) error {
-	inspection := s.inspectExport(ctx, nqn, blockPath, portalIP, portalPort, options)
-	if inspection.state == spdkExportHealthy {
-		return nil
+func (s *SPDKBackend) CheckExport(ctx context.Context, nqn, blockPath, ip string, port int, options map[string]string) error {
+	sub, err := s.checkTarget(ctx, nqn, blockPath, ip, port, options)
+	if err != nil {
+		return err
 	}
-	if inspection.state == spdkExportObservationUnavailable {
-		return &ExportObservationError{Err: inspection.detail}
+	if !sub.permitsOnly(s.authorizedHost) {
+		return ErrHostPolicy
 	}
-	return inspection.detail
+	return nil
 }
 
-func (s *SPDKBackend) ExportVolume(ctx context.Context, volumeName string, blockPath string, portalIP string, portalPort int, options map[string]string) (string, error) {
-	nqn := volumeidentity.NQN(volumeName)
-	klog.InfoS("Exporting SPDK NVMe-oF target", "blockPath", blockPath, "nqn", nqn, "portalIP", portalIP, "portalPort", portalPort)
-
-	inspection := s.inspectExport(ctx, nqn, blockPath, portalIP, portalPort, options)
-	if inspection.state == spdkExportHealthy {
-		return nqn, nil
-	}
-	if inspection.state == spdkExportObservationUnavailable {
-		return "", &ExportObservationError{Err: inspection.detail}
-	}
-	if inspection.state == spdkExportMismatch {
-		if err := CallSPDKRPCContext(ctx, "nvmf_delete_subsystem", nil, nqn); err != nil {
-			return "", fmt.Errorf("replace unhealthy SPDK subsystem %s: %w", nqn, err)
+func (s *SPDKBackend) ExportVolume(ctx context.Context, name, blockPath, ip string, port int, options map[string]string) (string, error) {
+	nqn := volumeidentity.NQN(name)
+	sub, err := s.checkTarget(ctx, nqn, blockPath, ip, port, options)
+	if errors.Is(err, errSubsystemMissing) {
+		if err := EnsureNVMeTransport(ctx); err != nil {
+			return "", err
 		}
+		if err := CallSPDKRPCContext(ctx, "nvmf_create_subsystem", nil, nqn, "-s", "distort"); err != nil {
+			return "", err
+		}
+		// A lost response does not establish ownership of a later subsystem
+		// at the same NQN. Leave partial state for inspection, never delete it.
+		if err := CallSPDKRPCContext(ctx, "nvmf_subsystem_add_ns", nil, nqn, s.id.VolumeUUID, "-n", "1"); err != nil {
+			return "", err
+		}
+		sub, err = s.inspectExport(ctx, nqn)
 	}
-
-	if err := EnsureNVMeTransport(ctx); err != nil {
+	if errors.Is(err, errListenerMissing) {
+		if err := CallSPDKRPCContext(ctx, "nvmf_subsystem_add_listener", nil, nqn, "-t", "RDMA", "-a", ip, "-s", strconv.Itoa(port)); err != nil {
+			return "", err
+		}
+		sub, err = s.inspectExport(ctx, nqn)
+	}
+	if err != nil {
 		return "", err
 	}
-
-	// 1. Create Subsystem
-	err := CallSPDKRPCContext(ctx, "nvmf_create_subsystem", nil, nqn, "-s", "distort")
-	if err != nil {
-		return "", fmt.Errorf("failed to create SPDK subsystem %s: %w", nqn, err)
+	if !sub.permitsOnly("") && !sub.permitsOnly(s.authorizedHost) {
+		return "", ErrHostPolicy
 	}
-
-	// 2. Add Namespace
-	err = CallSPDKRPCContext(ctx, "nvmf_subsystem_add_ns", nil, nqn, blockPath)
-	if err != nil {
-		_ = CallSPDKRPCContext(ctx, "nvmf_delete_subsystem", nil, nqn)
-		return "", fmt.Errorf("failed to add namespace %s to subsystem: %w", blockPath, err)
-	}
-
-	// 3. Add Listener
-	err = CallSPDKRPCContext(ctx, "nvmf_subsystem_add_listener", nil, nqn, "-t", "RDMA", "-a", portalIP, "-s", fmt.Sprintf("%d", portalPort))
-	if err != nil {
-		_ = CallSPDKRPCContext(ctx, "nvmf_delete_subsystem", nil, nqn)
-		return "", fmt.Errorf("failed to add RDMA listener to subsystem: %w", err)
-	}
-
 	return nqn, nil
 }
 
 func (s *SPDKBackend) ReconcileHostAccess(ctx context.Context, nqn, hostNQN string) error {
-	if err := ctx.Err(); err != nil {
+	current, err := s.inspectExport(ctx, nqn)
+	if err != nil {
 		return err
 	}
-	type subsystemRecord struct {
-		NQN          string `json:"nqn"`
-		AllowAnyHost bool   `json:"allow_any_host"`
-		Hosts        []struct {
-			NQN string `json:"nqn"`
-		} `json:"hosts"`
-	}
-	var subsystems []subsystemRecord
-	if err := CallSPDKRPCContext(ctx, "nvmf_get_subsystems", &subsystems); err != nil {
-		return fmt.Errorf("list SPDK subsystems before reconciling host access: %w", err)
-	}
-	var current *subsystemRecord
-	for index := range subsystems {
-		if subsystems[index].NQN == nqn {
-			current = &subsystems[index]
-			break
-		}
-	}
-	if current == nil {
-		return fmt.Errorf("SPDK subsystem %s does not exist", nqn)
-	}
-	exact := !current.AllowAnyHost && len(current.Hosts) <= 1
-	if hostNQN == "" {
-		exact = exact && len(current.Hosts) == 0
-	} else {
-		exact = exact && len(current.Hosts) == 1 && current.Hosts[0].NQN == hostNQN
-	}
-	if exact {
+	if current.permitsOnly(hostNQN) {
 		return nil
 	}
-	if current.AllowAnyHost {
+	if *current.AllowAnyHost {
 		if err := CallSPDKRPCContext(ctx, "nvmf_subsystem_allow_any_host", nil, nqn, "-d"); err != nil {
-			return fmt.Errorf("disable unrestricted host access for %s: %w", nqn, err)
+			return err
 		}
 	}
 	for _, host := range current.Hosts {
-		if err := ctx.Err(); err != nil {
+		// SPDK v26.01 disconnects matching controllers during remove_host.
+		if err := CallSPDKRPCContext(ctx, "nvmf_subsystem_remove_host", nil, nqn, host.NQN); err != nil {
 			return err
 		}
-		// SPDK v26.01 folds controller disconnection into remove_host. The RPC
-		// returns only after matching connections are gone or this timeout expires.
-		if err := CallSPDKRPCContext(ctx, "nvmf_subsystem_remove_host", nil, nqn, host.NQN); err != nil {
-			return fmt.Errorf("disconnect and remove stale host %s from %s: %w", host.NQN, nqn, err)
+	}
+	if *current.AllowAnyHost || len(current.Hosts) > 0 {
+		current, err = s.inspectExport(ctx, nqn)
+		if err != nil {
+			return err
+		}
+		if !current.permitsOnly("") {
+			return fmt.Errorf("could not verify SPDK host revocation for %s", nqn)
 		}
 	}
-	if hostNQN != "" {
-		if err := CallSPDKRPCContext(ctx, "nvmf_subsystem_add_host", nil, nqn, hostNQN); err != nil {
-			return fmt.Errorf("authorize host %s for %s: %w", hostNQN, nqn, err)
-		}
+	if hostNQN == "" {
+		return nil
+	}
+	if err := CallSPDKRPCContext(ctx, "nvmf_subsystem_add_host", nil, nqn, hostNQN); err != nil {
+		return err
+	}
+	current, err = s.inspectExport(ctx, nqn)
+	if err != nil {
+		return err
+	}
+	if !current.permitsOnly(hostNQN) {
+		return fmt.Errorf("could not verify exclusive SPDK host access for %s", nqn)
 	}
 	return nil
 }

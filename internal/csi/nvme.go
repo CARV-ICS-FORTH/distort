@@ -19,17 +19,17 @@ package csi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 
+	"golang.org/x/sys/unix"
 	"k8s.io/klog/v2"
 )
-
-// NVMeDevice represents a block device retrieved from `nvme list-subsys -o json`
-type NVMeDevice struct {
-	Name string
-}
 
 type NVMESubsystem struct {
 	NQN   string `json:"NQN"`
@@ -57,9 +57,11 @@ func ConnectRDMA(ctx context.Context, nqn, portalIP, portalPort, hostNQN string)
 	// of the more recognizable "already connected" message. Observe the durable
 	// kernel state before issuing another connect rather than relying on CLI
 	// error text.
-	if devicePath, err := GetDeviceByNQN(ctx, nqn); err == nil {
-		klog.InfoS("NVMe target is already connected", "nqn", nqn, "devicePath", devicePath)
+	if controller, err := liveController(ctx, nqn); err == nil {
+		klog.InfoS("NVMe target is already connected", "nqn", nqn, "controller", controller)
 		return false, nil
+	} else if !errors.Is(err, errNVMePending) {
+		return false, err
 	}
 	if err := ctx.Err(); err != nil {
 		return false, fmt.Errorf("inspect existing NVMe connection: %w", err)
@@ -81,8 +83,8 @@ func ConnectRDMA(ctx context.Context, nqn, portalIP, portalPort, hostNQN string)
 		// observation above. Prefer the resulting live kernel state over
 		// version-specific nvme-cli error wording and leave that connection owned
 		// by the successful staging operation.
-		if devicePath, observationErr := GetDeviceByNQN(ctx, nqn); observationErr == nil {
-			klog.InfoS("NVMe target became connected concurrently", "nqn", nqn, "devicePath", devicePath)
+		if controller, observationErr := liveController(ctx, nqn); observationErr == nil {
+			klog.InfoS("NVMe target became connected concurrently", "nqn", nqn, "controller", controller)
 			return false, nil
 		}
 		return true, fmt.Errorf("nvme connect failed: %v, output: %s", err, string(out))
@@ -109,10 +111,9 @@ func DisconnectRDMA(ctx context.Context, nqn string) error {
 	return nil
 }
 
-// GetDeviceByNQN finds the block device (e.g., /dev/nvmeXn1) associated with an NQN.
-func GetDeviceByNQN(ctx context.Context, nqn string) (string, error) {
+func liveController(ctx context.Context, nqn string) (string, error) {
 	cmd := exec.CommandContext(ctx, "nvme", "list-subsys", "-o", "json")
-	out, err := cmd.CombinedOutput()
+	out, err := cmd.Output()
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("nvme list-subsys interrupted: %w", ctx.Err())
@@ -120,29 +121,132 @@ func GetDeviceByNQN(ctx context.Context, nqn string) (string, error) {
 		return "", fmt.Errorf("nvme list-subsys failed: %v, output: %s", err, string(out))
 	}
 
-	return deviceByNQN(out, nqn)
+	return controllerByNQN(out, nqn)
 }
 
-func deviceByNQN(data []byte, nqn string) (string, error) {
+func controllerByNQN(data []byte, nqn string) (string, error) {
 	var list NVMEHostList
 	if err := json.Unmarshal(data, &list); err != nil {
 		return "", fmt.Errorf("failed to parse nvme list-subsys JSON: %v", err)
 	}
 
+	var controller string
 	for _, host := range list {
 		for _, sys := range host.Subsystems {
-			if sys.NQN == nqn {
-				for _, p := range sys.Paths {
-					if p.State == "live" && p.Name != "" {
-						// We need to return the block device, not the controller.
-						// e.g., if Name is "nvme1", the block device is likely "nvme1n1"
-						// We assume namespace 1.
-						return "/dev/" + p.Name + "n1", nil
-					}
+			if sys.NQN != nqn {
+				continue
+			}
+			for _, p := range sys.Paths {
+				if p.State != "live" {
+					continue
 				}
+				if controller != "" || !controllerName.MatchString(p.Name) || p.Transport != "rdma" {
+					return "", fmt.Errorf("unexpected or ambiguous live NVMe path for %s", nqn)
+				}
+				controller = p.Name
 			}
 		}
 	}
+	if controller == "" {
+		return "", fmt.Errorf("%w: controller for %s", errNVMePending, nqn)
+	}
+	return controller, nil
+}
 
-	return "", fmt.Errorf("device for NQN %s not found", nqn)
+var (
+	errNVMePending = errors.New("NVMe device not found")
+	controllerName = regexp.MustCompile(`^nvme[0-9]+$`)
+	namespaceName  = regexp.MustCompile(`^nvme[0-9]+n[0-9]+$`)
+)
+
+// namespaceByController accepts a direct namespace or a native multipath
+// head linked to the live controller. Linux instance numbers are not NSIDs.
+func namespaceByController(class, controller, nqn string) (string, error) {
+	ctrl := filepath.Join(class, "nvme", controller)
+	ctrlInfo, err := os.Stat(ctrl)
+	if err != nil {
+		return "", err
+	}
+	if err := checkSysfs(ctrl, "subsysnqn", nqn); err != nil {
+		return "", err
+	}
+	entries, err := os.ReadDir(filepath.Join(class, "block"))
+	if err != nil {
+		return "", err
+	}
+	var name string
+	for _, entry := range entries {
+		if !namespaceName.MatchString(entry.Name()) {
+			continue
+		}
+		block := filepath.Join(class, "block", entry.Name())
+		parent := filepath.Join(block, "device")
+		info, err := os.Stat(parent)
+		if err != nil {
+			return "", err
+		}
+		if !os.SameFile(info, ctrlInfo) {
+			link, err := os.Stat(filepath.Join(parent, controller))
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return "", err
+			}
+			if !os.SameFile(link, ctrlInfo) {
+				continue
+			}
+		}
+		if err := checkSysfs(parent, "subsysnqn", nqn); err != nil {
+			return "", err
+		}
+		if err := checkSysfs(block, "nsid", "1"); err != nil {
+			return "", err
+		}
+		if name != "" {
+			return "", fmt.Errorf("multiple block devices for %s", nqn)
+		}
+		name = entry.Name()
+	}
+	if name == "" {
+		return "", errNVMePending
+	}
+	return name, nil
+}
+
+func checkSysfs(dir, attribute, want string) error {
+	data, err := os.ReadFile(filepath.Join(dir, attribute))
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(string(data)) != want {
+		return fmt.Errorf("unexpected %s for %s", attribute, dir)
+	}
+	return nil
+}
+
+// GetDeviceByNQN also checks the udev node against the observed sysfs
+// device number, so a stale /dev entry cannot be probed or formatted.
+func GetDeviceByNQN(ctx context.Context, nqn string) (string, error) {
+	controller, err := liveController(ctx, nqn)
+	if err != nil {
+		return "", err
+	}
+	name, err := namespaceByController("/sys/class", controller, nqn)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join("/dev", name)
+	var stat unix.Stat_t
+	if err := unix.Lstat(path, &stat); err != nil {
+		return "", err
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFBLK {
+		return "", fmt.Errorf("%s is not a block device", path)
+	}
+	dev := stat.Rdev
+	if err := checkSysfs(filepath.Join("/sys/class/block", name), "dev", fmt.Sprintf("%d:%d", unix.Major(dev), unix.Minor(dev))); err != nil {
+		return "", err
+	}
+	return path, nil
 }

@@ -245,39 +245,6 @@ func TestKernelExportRetriesAfterPartialLinkFailure(t *testing.T) {
 	}
 }
 
-func TestSPDKHostAccessRevokesOldHostBeforeAuthorizingReplacement(t *testing.T) {
-	fakeBin := t.TempDir()
-	logPath := filepath.Join(t.TempDir(), "rpc-calls")
-	script := `printf '%s\n' "$*" >> "$RPC_LOG"
-if [ "$1" = nvmf_get_subsystems ]; then
-  printf '[{"nqn":"nqn.test:spdk-fencing","allow_any_host":true,"hosts":[{"nqn":"nqn.test:old-host"}]}]\n'
-else
-  printf 'true\n'
-fi`
-	executable := writeTestExecutable(t, fakeBin, "rpc.py", script)
-	oldExecutable := spdkRPCExecutable
-	spdkRPCExecutable = executable
-	t.Setenv("RPC_LOG", logPath)
-	t.Cleanup(func() { spdkRPCExecutable = oldExecutable })
-
-	newHost := "nqn.2026-01.io.distort:host-33333333333333333333333333333333"
-	if err := (&SPDKBackend{}).ReconcileHostAccess(context.Background(), "nqn.test:spdk-fencing", newHost); err != nil {
-		t.Fatal(err)
-	}
-	calls, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(calls)
-	disable := strings.Index(text, "nvmf_subsystem_allow_any_host nqn.test:spdk-fencing -d")
-	remove := strings.Index(text, "nvmf_subsystem_remove_host nqn.test:spdk-fencing nqn.test:old-host")
-	add := strings.Index(text, "nvmf_subsystem_add_host nqn.test:spdk-fencing "+newHost)
-	if disable < 0 || remove < disable || add < remove ||
-		strings.Contains(text, "nvmf_subsystem_disconnect_host") || strings.Contains(text, "--timeout-ms") {
-		t.Fatalf("unsafe SPDK host transition order:\n%s", text)
-	}
-}
-
 func TestPartedSetupStorageIsIdempotentWhenPartitionExists(t *testing.T) {
 	disk := installFakePartedDisk(t)
 	disk.initialized = true
@@ -884,142 +851,221 @@ func TestCallSPDKRPCContextTerminatesHungCommand(t *testing.T) {
 	}
 }
 
-func TestSPDKExportHealthChecksBackingBdevAndListener(t *testing.T) {
-	fakeBin := t.TempDir()
-	writeTestExecutable(t, fakeBin, "pidof", "exit 0")
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	rpc := writeTestExecutable(t, fakeBin, "rpc.py", `
-case "$1" in
-  rpc_get_methods) printf '[]\n' ;;
-  bdev_get_bdevs)
-    if [ "$3" = "lvs/volume" ]; then
-      printf '[{"name":"lvol-uuid","uuid":"lvol-uuid","aliases":["lvs/volume"]}]\n'
-    else
-      printf '[]\n'
-    fi ;;
-  nvmf_get_subsystems) printf '[{"nqn":"nqn.test","namespaces":[{"bdev_name":"lvol-uuid"}],"listen_addresses":[{"trtype":"RDMA","traddr":"192.0.2.10","trsvcid":"4420"}]}]\n' ;;
-  *) printf 'unexpected method %s\n' "$1" >&2; exit 8 ;;
-esac`)
-	oldExecutable := spdkRPCExecutable
-	oldInspect := inspectSPDKProcess
-	spdkRPCExecutable = rpc
-	inspectSPDKProcess = func() (spdkProcessState, error) {
-		return spdkProcessState{running: true, coreMask: "0x1"}, nil
-	}
-	t.Cleanup(func() {
-		spdkRPCExecutable = oldExecutable
-		inspectSPDKProcess = oldInspect
-	})
+const (
+	f28Bdev     = `{"name":"lvol-uuid","uuid":"lvol-uuid","aliases":["lvs_base/volume"],"block_size":4096,"num_blocks":16,"driver_specific":{"lvol":{"base_bdev":"base","lvol_store_uuid":"store-id"}}}`
+	f28NS       = `{"nsid":1,"bdev_name":"lvol-uuid"}`
+	f28Listener = `{"trtype":"RDMA","traddr":"192.0.2.10","trsvcid":"4420"}`
+)
 
-	backend := &SPDKBackend{}
-	if err := backend.CheckExport(context.Background(), "nqn.test", "lvs/volume", "192.0.2.10", 4420, nil); err != nil {
-		t.Fatalf("healthy export rejected: %v", err)
-	}
-	if err := backend.CheckExport(context.Background(), "nqn.test", "lvs/wrong", "192.0.2.10", 4420, nil); err == nil {
-		t.Fatal("wrong backing bdev was accepted")
-	}
-	if err := backend.CheckExport(context.Background(), "nqn.test", "lvs/volume", "192.0.2.11", 4420, nil); err == nil {
-		t.Fatal("wrong listener address was accepted")
+func f28Subsystem(namespaces, listeners string) string {
+	return fmt.Sprintf(`[{"nqn":%q,"allow_any_host":false,"hosts":[],"namespaces":[%s],"listen_addresses":[%s]}]`, volumeidentity.NQN("volume"), namespaces, listeners)
+}
+
+func f28Target(t *testing.T) (*SPDKBackend, string) {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls")
+	t.Setenv("LOG", log)
+	t.Setenv("STATE", filepath.Join(dir, "state"))
+	t.Setenv("BDEVS", "["+f28Bdev+"]")
+	t.Setenv("SUBS", f28Subsystem(f28NS, f28Listener))
+	t.Setenv("NO_LISTENER", f28Subsystem(f28NS, ""))
+	t.Setenv("HEALTHY", f28Subsystem(f28NS, f28Listener))
+	oldRPC, oldInspect := spdkRPCExecutable, inspectSPDKProcess
+	t.Cleanup(func() { spdkRPCExecutable, inspectSPDKProcess = oldRPC, oldInspect })
+	inspectSPDKProcess = func() (spdkProcessState, error) { return spdkProcessState{running: true, coreMask: "0x1"}, nil }
+	spdkRPCExecutable = writeTestExecutable(t, dir, "rpc.py", `
+case "$1" in
+  rpc_get_methods) echo '[]'; exit ;;
+  nvmf_get_transports) echo '[{"trtype":"RDMA"}]'; exit ;;
+  nvmf_get_subsystems)
+    if [ -f "$STATE" ]; then cat "$STATE"; else echo "$SUBS"; fi
+    exit ;;
+  bdev_get_bdevs)
+    [ "$#" = 1 ] || exit 8
+    if [ "$BDEVS" = timeout ]; then exec sleep 10; fi
+    if [ "$BDEVS" = fail ]; then exit 9; fi
+    echo "$BDEVS"; exit ;;
+esac
+echo "$*" >> "$LOG"
+case "$1" in
+  nvmf_create_subsystem) ;;
+  nvmf_subsystem_add_ns)
+    echo "$NO_LISTENER" > "$STATE"
+    if [ "${LOSE_RESPONSE:-}" = yes ]; then exit 9; fi ;;
+  nvmf_subsystem_add_listener|nvmf_subsystem_remove_host) echo "$HEALTHY" > "$STATE" ;;
+  nvmf_subsystem_allow_any_host) ;;
+  nvmf_subsystem_add_host) echo "$AUTHORIZED" > "$STATE" ;;
+  *) exit 8 ;;
+esac
+echo true`)
+	id := VolumeIdentity{BackendVolumeID: "lvs_base/volume", VolumeName: "volume", VolumeUUID: "lvol-uuid", BaseBdev: "base", VolumeStoreName: "lvs_base", VolumeStoreUUID: "store-id", CapacityBytes: 65536}
+	return (&SPDKBackend{}).ForAllocation(id, "192.0.2.10", 4420, ""), log
+}
+
+func TestF28SPDKExport(t *testing.T) {
+	healthy := f28Subsystem(f28NS, f28Listener)
+	second := strings.Replace(f28NS, "1", "2", 1)
+	for _, tc := range []struct {
+		name, sub, bdev string
+		observation     bool
+	}{
+		{"missing NSID", f28Subsystem(`{"bdev_name":"lvol-uuid"}`, f28Listener), "", false},
+		{"zero NSID", f28Subsystem(strings.Replace(f28NS, "1", "0", 1), f28Listener), "", false},
+		{"NSID 2", f28Subsystem(second, f28Listener), "", false},
+		{"wrong first", f28Subsystem(`{"nsid":1,"bdev_name":"other"},`+second, f28Listener), "", false},
+		{"extra namespace", f28Subsystem(f28NS+","+second, f28Listener), "", false},
+		{"conflicting name", strings.Replace(healthy, `"nsid"`, `"name":"other","nsid"`, 1), "", false},
+		{"wrong address", strings.Replace(healthy, "192.0.2.10", "192.0.2.11", 1), "", false},
+		{"wrong service", strings.Replace(healthy, "4420", "4421", 1), "", false},
+		{"extra listener", f28Subsystem(f28NS, f28Listener+","+f28Listener), "", false},
+		{"open access", strings.Replace(healthy, "false", "true", 1), "", false},
+		{"unexpected host", strings.Replace(healthy, `"hosts":[]`, `"hosts":[{"nqn":"other"}]`, 1), "", false},
+		{"duplicate NQN", healthy[:len(healthy)-1] + "," + healthy[1:], "", true},
+		{"missing ACL", strings.Replace(healthy, `"hosts":[],`, "", 1), "", true},
+		{"malformed", "{", "", true},
+		{"incomplete inventory", "[]", "[null," + f28Bdev + "]", true},
+		{"duplicate alias", healthy, "[" + f28Bdev + "," + strings.ReplaceAll(f28Bdev, "lvol-uuid", "other") + "]", false},
+		{"wrong uuid", healthy, "[" + strings.Replace(f28Bdev, `"uuid":"lvol-uuid"`, `"uuid":"other"`, 1) + "]", false},
+		{"wrong store", healthy, "[" + strings.Replace(f28Bdev, "store-id", "other", 1) + "]", false},
+		{"absent target wrong allocation", "[]", "[]", false},
+		{"RPC failure", healthy, "fail", true},
+		{"timeout", healthy, "timeout", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target, log := f28Target(t)
+			t.Setenv("SUBS", tc.sub)
+			if tc.bdev != "" {
+				t.Setenv("BDEVS", tc.bdev)
+			}
+			ctx := t.Context()
+			if tc.bdev == "timeout" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 150*time.Millisecond)
+				defer cancel()
+			}
+			_, err := target.ExportVolume(ctx, "volume", target.id.BackendVolumeID, target.portalIP, 4420, nil)
+			if err == nil || IsExportObservationError(err) != tc.observation {
+				t.Fatalf("unexpected export result: %v", err)
+			}
+			if tc.bdev == "timeout" && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected deadline, got %v", err)
+			}
+			t.Setenv("BDEVS", "["+f28Bdev+"]")
+			t.Setenv("SUBS", healthy)
+			if _, err := target.ExportVolume(t.Context(), "volume", target.id.BackendVolumeID, target.portalIP, 4420, nil); err != nil {
+				t.Fatalf("healthy retry: %v", err)
+			}
+			if calls, err := os.ReadFile(log); !os.IsNotExist(err) {
+				t.Fatalf("unexpected mutations: %s (%v)", calls, err)
+			}
+		})
 	}
 }
 
-func TestSPDKExportObservationFailureDoesNotReplaceLiveSubsystem(t *testing.T) {
-	fakeBin := t.TempDir()
-	writeTestExecutable(t, fakeBin, "pidof", "exit 0")
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	firstInspection := filepath.Join(t.TempDir(), "first-inspection")
-	mutations := filepath.Join(t.TempDir(), "mutations")
-	volumeName := "observation-safe"
-	nqn := volumeidentity.NQN(volumeName)
-	rpcBody := fmt.Sprintf(`
-case "$1" in
-  rpc_get_methods) printf '[]\n' ;;
-  nvmf_get_subsystems) printf '[{"nqn":%q,"namespaces":[{"bdev_name":"lvol-uuid"}],"listen_addresses":[{"trtype":"RDMA","traddr":"192.0.2.10","trsvcid":"4420"}]}]\n' ;;
-  bdev_get_bdevs)
-    if [ ! -f %q ]; then
-      touch %q
-      printf 'temporary inspection failure\n' >&2
-      exit 9
-    fi
-    printf '[{"name":"lvol-uuid","uuid":"lvol-uuid","aliases":["lvs/volume"]}]\n' ;;
-  nvmf_delete_subsystem|nvmf_create_subsystem|nvmf_subsystem_add_ns|nvmf_subsystem_add_listener)
-    printf '%%s\n' "$*" >> %q
-    printf 'true\n' ;;
-  *) printf 'unexpected method %%s\n' "$1" >&2; exit 8 ;;
-esac`, nqn, firstInspection, firstInspection, mutations)
-	rpc := writeTestExecutable(t, fakeBin, "rpc.py", rpcBody)
-	oldExecutable := spdkRPCExecutable
-	oldInspect := inspectSPDKProcess
-	spdkRPCExecutable = rpc
-	inspectSPDKProcess = func() (spdkProcessState, error) {
-		return spdkProcessState{running: true, coreMask: "0x1"}, nil
-	}
-	t.Cleanup(func() {
-		spdkRPCExecutable = oldExecutable
-		inspectSPDKProcess = oldInspect
-	})
-
-	backend := &SPDKBackend{}
-	if _, err := backend.ExportVolume(context.Background(), volumeName, "lvs/volume", "192.0.2.10", 4420, nil); !IsExportObservationError(err) {
-		t.Fatalf("first ExportVolume error = %v, want observation error", err)
-	}
-	if _, err := os.Stat(mutations); !os.IsNotExist(err) {
-		t.Fatalf("observation failure mutated live subsystem; stat error=%v", err)
-	}
-	if got, err := backend.ExportVolume(context.Background(), volumeName, "lvs/volume", "192.0.2.10", 4420, nil); err != nil || got != nqn {
-		t.Fatalf("healthy retry returned nqn=%q err=%v", got, err)
-	}
-	if _, err := os.Stat(mutations); !os.IsNotExist(err) {
-		t.Fatalf("healthy retry mutated exact subsystem; stat error=%v", err)
+func TestF28SPDKReconstruction(t *testing.T) {
+	nqn := volumeidentity.NQN("volume")
+	for _, tc := range []struct {
+		name, initial string
+		badReadback   bool
+	}{
+		{"absent", "[]", false}, {"missing listener", f28Subsystem(f28NS, ""), false}, {"incorrect postflight", "[]", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target, log := f28Target(t)
+			t.Setenv("SUBS", tc.initial)
+			if tc.badReadback {
+				t.Setenv("HEALTHY", f28Subsystem(f28NS+","+f28NS, f28Listener))
+			}
+			if err := target.CheckExport(t.Context(), nqn, target.id.BackendVolumeID, target.portalIP, 4420, nil); err == nil {
+				t.Fatal("incomplete export accepted")
+			}
+			got, err := target.ExportVolume(t.Context(), "volume", target.id.BackendVolumeID, target.portalIP, 4420, nil)
+			if (err != nil) != tc.badReadback || (err == nil && got != nqn) {
+				t.Fatalf("unexpected result %q: %v", got, err)
+			}
+			want := []string{"nvmf_create_subsystem " + nqn + " -s distort", "nvmf_subsystem_add_ns " + nqn + " lvol-uuid -n 1", "nvmf_subsystem_add_listener " + nqn + " -t RDMA -a 192.0.2.10 -s 4420"}
+			if tc.initial != "[]" {
+				want = want[2:]
+			}
+			calls, err := os.ReadFile(log)
+			if err != nil || !slices.Equal(strings.Split(strings.TrimSpace(string(calls)), "\n"), want) {
+				t.Fatalf("unexpected calls %s: %v", calls, err)
+			}
+		})
 	}
 }
 
-func TestSPDKExportRepairsConfirmedMismatch(t *testing.T) {
-	fakeBin := t.TempDir()
-	writeTestExecutable(t, fakeBin, "pidof", "exit 0")
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	callsPath := filepath.Join(t.TempDir(), "mutation-calls")
-	volumeName := "confirmed-mismatch"
-	nqn := volumeidentity.NQN(volumeName)
-	rpcBody := fmt.Sprintf(`
-case "$1" in
-  rpc_get_methods) printf '[]\n' ;;
-  nvmf_get_subsystems) printf '[{"nqn":%q,"namespaces":[{"bdev_name":"lvol-uuid"}],"listen_addresses":[{"trtype":"RDMA","traddr":"192.0.2.99","trsvcid":"4420"}]}]\n' ;;
-  bdev_get_bdevs) printf '[{"name":"lvol-uuid","aliases":["lvs/volume"]}]\n' ;;
-  nvmf_get_transports) printf '[{"trtype":"RDMA"}]\n' ;;
-  nvmf_delete_subsystem|nvmf_create_subsystem|nvmf_subsystem_add_ns|nvmf_subsystem_add_listener)
-    printf '%%s\n' "$*" >> %q
-    printf 'true\n' ;;
-  *) printf 'unexpected method %%s\n' "$1" >&2; exit 8 ;;
-esac`, nqn, callsPath)
-	rpc := writeTestExecutable(t, fakeBin, "rpc.py", rpcBody)
-	oldExecutable := spdkRPCExecutable
-	oldInspect := inspectSPDKProcess
-	spdkRPCExecutable = rpc
-	inspectSPDKProcess = func() (spdkProcessState, error) {
-		return spdkProcessState{running: true, coreMask: "0x1"}, nil
+func TestF28SPDKLostNamespaceResponse(t *testing.T) {
+	target, log := f28Target(t)
+	t.Setenv("SUBS", "[]")
+	t.Setenv("LOSE_RESPONSE", "yes")
+	export := func() error {
+		_, err := target.ExportVolume(t.Context(), "volume", target.id.BackendVolumeID, target.portalIP, 4420, nil)
+		return err
 	}
-	t.Cleanup(func() {
-		spdkRPCExecutable = oldExecutable
-		inspectSPDKProcess = oldInspect
-	})
-
-	got, err := (&SPDKBackend{}).ExportVolume(context.Background(), volumeName, "lvs/volume", "192.0.2.10", 4420, nil)
-	if err != nil || got != nqn {
-		t.Fatalf("confirmed mismatch repair returned nqn=%q err=%v", got, err)
+	if err := export(); err == nil {
+		t.Fatal("lost response reported success")
 	}
-	calls, err := os.ReadFile(callsPath)
+	if err := export(); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := os.ReadFile(log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{
-		"nvmf_delete_subsystem " + nqn,
-		"nvmf_create_subsystem " + nqn + " -s distort",
-		"nvmf_subsystem_add_ns " + nqn + " lvs/volume",
-		"nvmf_subsystem_add_listener " + nqn + " -t RDMA -a 192.0.2.10 -s 4420",
+	methods := make([]string, 0, 3)
+	for line := range strings.Lines(string(calls)) {
+		methods = append(methods, strings.Fields(line)[0])
 	}
-	if gotCalls := strings.FieldsFunc(strings.TrimSpace(string(calls)), func(r rune) bool { return r == '\n' }); !slices.Equal(gotCalls, want) {
-		t.Fatalf("repair calls = %#v, want %#v", gotCalls, want)
+	if !slices.Equal(methods, []string{"nvmf_create_subsystem", "nvmf_subsystem_add_ns", "nvmf_subsystem_add_listener"}) {
+		t.Fatalf("unsafe partial creation retry: %s", calls)
+	}
+}
+
+func TestF28SPDKRefusesAccessOnNamespaceChange(t *testing.T) {
+	target, log := f28Target(t)
+	nqn := volumeidentity.NQN("volume")
+	if err := target.CheckExport(t.Context(), nqn, target.id.BackendVolumeID, target.portalIP, 4420, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SUBS", f28Subsystem(f28NS+","+f28NS, f28Listener))
+	if err := target.ReconcileHostAccess(t.Context(), nqn, "new"); err == nil {
+		t.Fatal("accepted changed namespace")
+	}
+	if calls, err := os.ReadFile(log); !os.IsNotExist(err) {
+		t.Fatalf("mutated changed export: %s (%v)", calls, err)
+	}
+}
+
+func TestF28SPDKHostAccess(t *testing.T) {
+	nqn := volumeidentity.NQN("volume")
+	target, log := f28Target(t)
+	withHost := func(host string) string {
+		return strings.Replace(f28Subsystem(f28NS, f28Listener), `"hosts":[]`, `"hosts":[{"nqn":"`+host+`"}]`, 1)
+	}
+	t.Setenv("SUBS", strings.Replace(withHost("old"), "false", "true", 1))
+	t.Setenv("AUTHORIZED", withHost("new"))
+	for range 2 {
+		if err := target.ReconcileHostAccess(t.Context(), nqn, "new"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls, err := os.ReadFile(log)
+	want := []string{"nvmf_subsystem_allow_any_host " + nqn + " -d", "nvmf_subsystem_remove_host " + nqn + " old", "nvmf_subsystem_add_host " + nqn + " new"}
+	if err != nil || !slices.Equal(strings.Split(strings.TrimSpace(string(calls)), "\n"), want) {
+		t.Fatalf("unsafe transition %s: %v", calls, err)
+	}
+	bound := target.ForAllocation(target.id, target.portalIP, 4420, "new")
+	if err := bound.CheckExport(t.Context(), nqn, target.id.BackendVolumeID, target.portalIP, 4420, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.CheckExport(t.Context(), nqn, target.id.BackendVolumeID, target.portalIP, 4420, nil); !errors.Is(err, ErrHostPolicy) {
+		t.Fatalf("unexpected host policy: %v", err)
+	}
+	t.Setenv("AUTHORIZED", withHost("other"))
+	if err := target.ReconcileHostAccess(t.Context(), nqn, "replacement"); err == nil {
+		t.Fatal("accepted wrong host after grant")
 	}
 }
 

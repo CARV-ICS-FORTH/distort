@@ -187,7 +187,7 @@ func (ns *NodeServer) mountPublished(ctx context.Context, source, target string,
 	return publishBindMount(ctx, source, target, readonly)
 }
 
-func (ns *NodeServer) waitForDevice(ctx context.Context, path string) error {
+func (ns *NodeServer) waitForDevice(ctx context.Context, nqn string) (string, error) {
 	pollInterval := ns.devicePollInterval
 	if pollInterval <= 0 {
 		pollInterval = 500 * time.Millisecond
@@ -196,21 +196,23 @@ func (ns *NodeServer) waitForDevice(ctx context.Context, path string) error {
 	if timeoutDuration <= 0 {
 		timeoutDuration = 5 * time.Second
 	}
-	timer := time.NewTimer(timeoutDuration)
-	defer timer.Stop()
+	ctx, cancel := context.WithTimeout(ctx, timeoutDuration)
+	defer cancel()
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for {
-		if _, err := ns.statPath(path); err == nil {
-			return nil
-		} else if !os.IsNotExist(err) {
-			return err
+		path, err := ns.findDevice(ctx, nqn)
+		if err == nil {
+			if _, err = ns.statPath(path); err == nil {
+				return path, nil
+			}
+		}
+		if !os.IsNotExist(err) && !errors.Is(err, errNVMePending) {
+			return "", err
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-			return fmt.Errorf("timed out waiting for %s", path)
+			return "", fmt.Errorf("waiting for %s (%v): %w", nqn, err, ctx.Err())
 		case <-ticker.C:
 		}
 	}
@@ -286,14 +288,10 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		}
 	}()
 
-	devPath, err := ns.findDevice(ctx, stage.nqn)
+	devPath, err := ns.waitForDevice(ctx, stage.nqn)
 	if err != nil {
 		return nil, nodeOperationError(ctx, fmt.Sprintf("Failed to locate block device for NQN %s", stage.nqn), err)
 	}
-	if err := ns.waitForDevice(ctx, devPath); err != nil {
-		return nil, nodeOperationError(ctx, fmt.Sprintf("Block device %s did not appear", devPath), err)
-	}
-
 	klog.InfoS("Mapped NQN to local block device", "nqn", stage.nqn, "devicePath", devPath)
 	klog.InfoS("Staging volume", "volumeID", stage.volumeID, "devicePath", devPath, "targetPath", stage.stagingTargetPath)
 

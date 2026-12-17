@@ -115,11 +115,7 @@ func (p *PartitionManager) setAttachmentCondition(ctx context.Context, key types
 	return p.Status().Patch(ctx, &latest, client.MergeFrom(base))
 }
 
-func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partition *storagev1alpha1.NVMePartition, backend plugins.TargetBackend) error {
-	attachment, err := p.attachmentForPartition(ctx, partition)
-	if err != nil {
-		return err
-	}
+func authorizedHost(partition *storagev1alpha1.NVMePartition, attachment *storagev1alpha1.NVMeVolumeAttachment) string {
 	desiredHost := ""
 	validAttachment := attachment != nil && attachment.DeletionTimestamp.IsZero() &&
 		controllerutil.ContainsFinalizer(attachment, attachmentidentity.Finalizer) &&
@@ -128,6 +124,33 @@ func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partit
 	if validAttachment {
 		desiredHost = attachment.Spec.HostNQN
 	}
+	return desiredHost
+}
+
+// Scope SPDK checks to the durable allocation and the currently authorized
+// attachment. A later host grant always re-reads the attachment.
+func (p *PartitionManager) exportBackend(ctx context.Context, backend plugins.TargetBackend, part *storagev1alpha1.NVMePartition, ip string, port int) (plugins.TargetBackend, error) {
+	spdk, ok := backend.(*plugins.SPDKBackend)
+	if !ok {
+		return backend, nil
+	}
+	var host string
+	if part.Status.NQN != "" {
+		attachment, err := p.attachmentForPartition(ctx, part)
+		if err != nil {
+			return nil, err
+		}
+		host = authorizedHost(part, attachment)
+	}
+	return spdk.ForAllocation(backendVolumeIdentity(part.Status), ip, port, host), nil
+}
+
+func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partition *storagev1alpha1.NVMePartition, backend plugins.TargetBackend) error {
+	attachment, err := p.attachmentForPartition(ctx, partition)
+	if err != nil {
+		return err
+	}
+	desiredHost := authorizedHost(partition, attachment)
 	if err := backend.ReconcileHostAccess(ctx, partition.Status.NQN, desiredHost); err != nil {
 		if attachment != nil && attachment.DeletionTimestamp.IsZero() {
 			_ = p.setAttachmentCondition(ctx, client.ObjectKeyFromObject(attachment), attachment.Spec.AttachmentID,
@@ -146,7 +169,7 @@ func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partit
 		}
 		return nil
 	}
-	if !validAttachment {
+	if desiredHost == "" {
 		return p.setAttachmentCondition(ctx, client.ObjectKeyFromObject(attachment), attachment.Spec.AttachmentID,
 			metav1.ConditionFalse, "AttachmentIdentityInvalid", "Attachment volume or host identity does not match the partition")
 	}
@@ -618,10 +641,14 @@ func (p *PartitionManager) reconcileExportedPartition(
 	if err != nil {
 		return true, ctrl.Result{}, err
 	}
+	backend, err = p.exportBackend(ctx, backend, partition, portalIP, partition.Status.PortalPort)
+	if err != nil {
+		return true, ctrl.Result{}, err
+	}
 	if checker, ok := backend.(plugins.ExportHealthChecker); ok {
 		err := checker.CheckExport(ctx, partition.Status.NQN, partition.Status.BackendVolumeID,
 			portalIP, partition.Status.PortalPort, partition.Spec.TargetOptions)
-		if err != nil {
+		if err != nil && !errors.Is(err, plugins.ErrHostPolicy) {
 			if plugins.IsExportObservationError(err) {
 				log.FromContext(ctx).Error(err, "Export health could not be observed; retrying without mutation", "nqn", partition.Status.NQN)
 				return true, ctrl.Result{RequeueAfter: partitionRetryInterval}, nil
@@ -716,7 +743,11 @@ func (p *PartitionManager) provisionPartition(
 	if _, err := p.revalidateDevice(ctx, partition, device, resolved.targetBackendName); err != nil {
 		return p.rejectUnauthorizedProvisioning(ctx, partition, err)
 	}
-	nqn, err := resolved.targetBackend.ExportVolume(ctx, externalID, verified.BackendVolumeID, portalIP, 4420, partition.Spec.TargetOptions)
+	backend, err := p.exportBackend(ctx, resolved.targetBackend, partition, portalIP, 4420)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	nqn, err := backend.ExportVolume(ctx, externalID, verified.BackendVolumeID, portalIP, 4420, partition.Spec.TargetOptions)
 	if err != nil {
 		logger.Error(err, "Failed to export volume as target")
 		return p.retryableProvisioningFailure(ctx, partition, "ExportFailed", err)

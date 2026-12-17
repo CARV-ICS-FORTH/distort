@@ -1,6 +1,10 @@
 # Linux validation handoff for P0-01 through P0-03
 
-**Status on 2026-12-16 — Linux validation pending.** Test the three fixes together on `dev` through `a45b7334b184c628a80a3ca34402e70bc86a49a8`. Record the actual checkout SHA and deployed image ID. P0-04 has not started.
+**Update on 2026-12-17 — P0-04 implemented locally, lab validation pending.** The working tree based on `eb2d7b3b56ad99540e305de4e841fec9d0d2d62a` passed native Linux amd64 builds, lint, host tests, envtest and the race suite with Go 1.26.8. The original F28 regression failed with `NSID 2 accepted: <nil>`. The new tests use simulated RPC responses and fake sysfs. See the [F28 lab checks](../content/local-testing.md#p0-04-exact-export-identity-checks) before sign-off.
+
+One isolated container using `kampia99/distort:0.5.0` (digest `sha256:994fe401cac93e5be11166726c4e6ff2f7cd3e3e9d9fe20f624cc955bf9c37e4`) confirmed the SPDK 26.01 headers and the CLI option `nvmf_subsystem_add_ns -n NSID`. The shipped `nvmf_tgt` exited with an illegal instruction on both `--version` and memory-only startup. No live RPC fixtures were captured. Check target compatibility on the lab CPU before deployment. This release image predates the working tree. All hardware gates below remain open.
+
+**Original handoff on 2026-12-16.** Test the three fixes together on `dev` through `a45b7334b184c628a80a3ca34402e70bc86a49a8`. Record the actual checkout SHA and deployed image ID.
 
 | Change | Linux evidence still needed |
 |---|---|
