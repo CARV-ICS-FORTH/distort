@@ -16,13 +16,13 @@ By offloading the control plane to a declarative Kubernetes Custom Resource Defi
 ## Storage safety priorities
 
 The [P0 remediation plan](docs/reports/p0-remediation-plan.md#implementation-and-evidence)
-tracks implementation and verification for each finding. P0-01 through P0-07
-have local test coverage. Hardware validation remains open for all seven.
+tracks implementation and verification for each finding. P0-01 through P0-08
+have local test coverage. Hardware validation remains open for all eight.
 The [Linux handoff](docs/reports/linux-validation-handoff-p0-01-to-03.md)
 lists the checks that require the isolated lab.
 
-Next, P0-08 covers backend selection and capacity reservations under competing
-managers (F34 and F37). P0-09 through P0-11 cover staging mount integrity,
+P0-08 adds device reservations for competing managers (F34 and F37).
+P0-09 addresses staging mount integrity next. P0-10 and P0-11 cover
 single-writer takeover and recovery after provider or metadata loss.
 
 ## Technical Features Roadmap

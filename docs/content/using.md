@@ -213,7 +213,7 @@ kubectl get nvmedeviceclaims
 
 ## Upgrading allocation recovery
 
-The following steps apply to development builds through P0-07. The
+The following steps apply to development builds through P0-08. The
 published 0.5.0 image predates the changes. Use a matching build, chart
 and CRDs when evaluating them in the disposable lab.
 
@@ -223,11 +223,13 @@ and CRDs when evaluating them in the disposable lab.
    `config/crd/bases` or the matching chart's `crds` directory. Verify
    the installed status schemas. The partition needs `allocationPhase`,
    GPT identifiers and byte boundaries, SPDK base, store and lvol identities,
-   `initializationRequired` and `initializationDurationMillis`. The device
-   needs [`spdkBindingFingerprint`](#spdk-cleanup-after-a-restart).
+   `initializationRequired`, `initializationDurationMillis` and
+   `reservationIntent`. The device needs `reservations` and
+   [`spdkBindingFingerprint`](#spdk-cleanup-after-a-restart).
 3. Apply the chart RBAC, including the CSI controller's permission to read
-   [device claims](#draining-a-device-claim). Upgrade the manager and
-   provider agents before the CSI controller. Use the matching target
+   [device claims](#draining-a-device-claim). Stop old scheduler instances.
+   Upgrade the manager first and verify the reservations below. Then upgrade
+   provider agents and finally the CSI controller. Use the matching target
    binary with the [initialization RPC](#isolation-on-reuse).
 4. Confirm live device identities, existing allocations and attachment
    owners before resuming operations. Keep old agents stopped. A downgrade
@@ -248,6 +250,32 @@ verify the recorded identities. If setup or creation was interrupted and
 there is no conclusive result, preserve the reservation and finalizer.
 Do not reset the phase, remove identifiers, create replacement storage
 or force-remove the finalizer. See the [recovery decision table](/internals/#64-allocation-and-recovery).
+
+### Checking device reservations
+
+Keep provisioning paused until every existing assigned partition has
+one entry in its device's `status.reservations`. Compare the immutable
+partition UID, backend and request rounded up to 4 MiB. For example, a
+65 MiB request reserves 68 MiB. Check the original device and claim UIDs
+against the inventory saved before the upgrade.
+
+```bash
+kubectl get nvmedevices -o yaml
+kubectl get nvmepartitions -A -o yaml
+```
+
+The manager seeds compatible existing assignments. Older partitions can
+lack `status.reservationIntent`. For new requests this field records the
+selected device and its version at admission. Later device versions are
+expected. A pending intent without an assigned node may be retried or
+withdrawn. A failed or terminating assignment continues to consume space.
+
+Each device supports up to 2,048 entries. If the inventory exceeds that
+limit, ownership conflicts, or an assigned entry is missing, keep changes
+paused and investigate the [placement state](/internals/#52-partition-placement-reconciler).
+Never manufacture an entry, edit a digest or clear an intent to free space.
+Older managers do not honor these reservations. Avoid mixed-version
+scheduling and preserve the new CRDs and status during rollback.
 
 ### Isolation on reuse
 
@@ -372,11 +400,10 @@ Use only one filesystem parameter in a StorageClass. DISTORT accepts both spelli
 
 > [!WARNING]
 > **Dedicate each physical controller to one backend.** Switching between
-> SPDK and kernel storage can destroy existing data. The scheduler checks
-> the recorded backend, but concurrent requests can arrive before the agent
-> records it. Avoid competing backend requests on an empty device. The
-> [P0-08 checks](/review-findings/#storage-safety-work-in-development)
-> cover that race and capacity reservations across managers.
+> SPDK and kernel storage can destroy existing data. P0-08 checks pending
+> reservations even before provider setup. Released 0.5.0 builds lack this
+> protection. Keep different backends on separate controllers and review the
+> [remaining hardware checks](/local-testing/#p0-08-backend-and-capacity-checks).
 
 #### Example StorageClass Configurations
 
@@ -498,7 +525,8 @@ kubectl apply -f pvc.yaml
 1. The CSI provisioner requests a volume. The CSI controller creates an
    `NVMePartition` for the requested size and backend.
 2. The manager selects a healthy provider with an active device claim
-   and sufficient capacity. The agent checks the assigned controller.
+   and sufficient capacity. It reserves the backend and rounded bytes.
+   The agent verifies that reservation and the assigned controller.
 3. The agent creates a persistent SPDK logical volume or a kernel GPT
    partition. It verifies the allocation and clears and reads back new
    storage before exporting it over NVMe-oF.

@@ -43,19 +43,19 @@ sidecars or Kubernetes garbage collection.
 
 ## P0 storage safety coverage
 
-The 17 December 2026 development checkout has host coverage through P0-07.
+The 17 December 2026 development checkout has host coverage through P0-08.
 The following commands reproduce the focused selection without a cluster.
 Run `make test` first to install the pinned envtest assets.
 
 ```bash
 KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)"
 export KUBEBUILDER_ASSETS
-go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|42)' ./internal/agent/... ./internal/controller ./internal/csi
-go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F26 || F27 || F29 || F32 || F33'
+go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|34|37|42)' ./internal/agent/... ./internal/controller ./internal/csi
+go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F26 || F27 || F29 || F32 || F33 || F34 || F37'
 ```
 
 Check for a pass on `TestF30F31ConditionalDelete/envtest`. Without the
-assets it skips. The controller selection ran five specs on this checkout.
+assets it skips. The controller selection ran 18 specs on this checkout.
 F26 and F27 share one spec. A skipped case or empty selection leaves its
 gate open.
 
@@ -68,10 +68,7 @@ gate open.
 | [P0-05 · F30, F31](/local-testing/#p0-05-conditional-deletion-checks) | Conditional deletes, reservation conflicts and replacement survival | Sidecar retries, garbage collection and preserved replacement access |
 | [P0-06 · F32](/local-testing/#p0-06-claim-drain-checks) | Claim-first drain, lost replies and finalizer order across namespaces | Active writer, actual revocation, namespace deletion and agent outage |
 | [P0-07 · F33](/local-testing/#p0-07-cold-spdk-cleanup-checks) | Cold restart, store verification, partial cleanup and retained capacity | Last-volume deletion, independent reload, sibling checksum, F5 and F17 |
-
-F34 and F37 are the next planned scenarios. They cover incompatible
-backend commitments and overlapping managers. Existing F6 coverage does
-not establish either guarantee across independent processes.
+| [P0-08 · F34, F37](/local-testing/#p0-08-backend-and-capacity-checks) | Concurrent backend and capacity decisions, lost replies, UID changes, migration and preflight checks | Manager processes during handoff, actual driver calls and verified cleanup |
 
 ## Reproducing a known finding
 

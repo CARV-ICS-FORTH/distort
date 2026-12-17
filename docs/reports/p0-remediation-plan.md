@@ -1,8 +1,8 @@
 # DISTORT P0 storage safety remediation plan
 
-**Status on 17 December 2026.** P0-01 through P0-06 are committed on the local `dev` branch. P0-07 is implemented and tested in the working tree based on `136f5e6`. No package has full hardware sign-off. The production decision remains **no-go**.
+**Status on 17 December 2026.** P0-01 through P0-07 are committed on the local `dev` branch. P0-08 is implemented and tested in the working tree based on `1b2fc7c`. No package has full hardware sign-off. The production decision remains **no-go**.
 
-**Next work is [P0-08](#p0-08-backend-and-capacity-reservations).** Start with F34 and F37 in envtest. The [Linux validation handoff](linux-validation-handoff-p0-01-to-03.md) records the local evidence and the separate lab work for P0-01 through P0-07.
+**Next work is [P0-09](#p0-09-staging-mount-integrity).** Start with the F35 staging and publish regressions. The [Linux validation handoff](linux-validation-handoff-p0-01-to-03.md) records the local evidence and the separate lab work for P0-01 through P0-08.
 
 **Baseline** — [Audit of 16 December 2026](audit-2026-12-16.md), revision `51402d96df4003ae0496e0d496b2f4ba867dcdfb`, version 0.5.0. The findings identify source-level gaps and risks. Reproduce the relevant behavior before claiming a runtime failure.
 
@@ -10,7 +10,7 @@
 
 ## 1. Scope and sequencing
 
-The ten P0 priorities in audit section 11 map to work packages below. The plan also includes every P0 scenario in audit section 8. F25 remains a guarded hardware test. F26–F33 and F42 now have host coverage. Selection varies by test layer. See the [coverage and selection guide](../content/testing.md#p0-storage-safety-coverage). The additional safety work under B10, B12, B16, B18, B24 and B28 is limited to dependencies of these P0 fixes. The broader P1 backlog remains open.
+The ten P0 priorities in audit section 11 map to work packages below. The plan also includes every P0 scenario in audit section 8. F25 remains a guarded hardware test. F26–F34, F37 and F42 now have host coverage. Selection varies by test layer. See the [coverage and selection guide](../content/testing.md#p0-storage-safety-coverage). The additional safety work under B10, B12, B16, B18, B24 and B28 is limited to dependencies of these P0 fixes. The broader P1 backlog remains open.
 
 | Order | Work package | Audit findings | Required scenarios | Depends on | Suggested owner |
 |---|---|---|---|---|---|
@@ -38,8 +38,9 @@ The package sections below retain the original requirements and acceptance scena
 | P0-04 | `81e8460` | [F28](../content/local-testing.md#p0-04-exact-export-identity-checks) checks SPDK namespace and listener identity and CSI sysfs mappings with fixtures. | Capture live SPDK 26.01 responses, match consumer device numbers and confirm data after repair. |
 | P0-05 | `bc78c2b` | [F30 and F31](../content/local-testing.md#p0-05-conditional-deletion-checks) exercise UID and version conflicts, replacement lifetimes and grant ordering against the API server. | Check sidecar retries, garbage collection and replacement access and data during F4 and attachment tests. |
 | P0-06 | `136f5e6` | [F32](../content/local-testing.md#p0-06-claim-drain-checks) traces claim ownership and finalizers through two namespaces, simulated ACL removal and lost replies. | Verify continued I/O during drain, actual revocation, namespace deletion, agent outage and sibling checksums. |
-| P0-07 | Working tree | [F33](../content/local-testing.md#p0-07-cold-spdk-cleanup-checks) covers same-boot controller recovery, conflicting inventories, repeat deletion and capacity retention. | Delete the last volume with a stopped target, repeat after agent restart, independently reload the store, verify a sibling and rerun F5 and F17. |
-| P0-08–11 | Planned | F34 and F37 are next. F35, F36, F44 and F50 remain planned. F25 has a guarded test. | Manager overlap, mount integrity, ordered writer takeover and recovery under provider or metadata loss. |
+| P0-07 | `1b2fc7c` | [F33](../content/local-testing.md#p0-07-cold-spdk-cleanup-checks) covers same-boot controller recovery, conflicting inventories, repeat deletion and capacity retention. | Delete the last volume with a stopped target, repeat after agent restart, independently reload the store, verify a sibling and rerun F5 and F17. |
+| P0-08 | Working tree | [F34 and F37](../content/local-testing.md#p0-08-backend-and-capacity-checks) cover independent manager clients, backend conflicts, lost writes, claim changes, legacy assignments and cleanup. | Repeat with overlapping manager processes, delayed provider setup, real driver transitions and verified teardown. |
+| P0-09–11 | Planned | F35 is next. F36, F44 and F50 remain planned. F25 has a guarded test. | Mount integrity, ordered writer takeover and recovery under provider or metadata loss. |
 
 The P0-04 release-container probe stopped with an illegal instruction before live RPC capture. Use a candidate image built from the reviewed checkout and verify CPU compatibility before running the lab suite. Host checks can proceed independently.
 
@@ -223,9 +224,9 @@ Use API interceptors to assert delete preconditions in [conditional deletion tes
 
 **Location** — [Scheduler](../../internal/controller/nvmepartition_controller.go), [capacity calculation](../../internal/controller/nvmedevice_controller.go), [backend assignment](../../internal/agent/device_guard.go) and [release](../../internal/agent/partition_manager.go).
 
-**Starting point.** The current scheduler uses a per-process device mutex. The agent records `activeBackend` after setup. F33 confirms that a terminating partition still counts toward capacity, but independent managers can still race. The P0-07 binding fingerprint records physical continuity only.
+**Baseline at `1b2fc7c`.** Two independent clients read the same empty 1 GiB device. The per-process mutex allowed both 700 MiB assignments. Both mixed-backend orders also authorized both requests before agent startup.
 
-**First local checks.** Reproduce the mixed-backend race before either agent runs, then synchronize two independent managers after they read the same free capacity. Preserve the failing traces before choosing the reservation design. Neither test needs a cluster.
+**Implemented locally.** A [partition intent](../../api/v1alpha1/nvmepartition_types.go) selects one device revision. A conditional [device status write](../../api/v1alpha1/nvmedevice_types.go) commits the backend and rounded bytes before publication. The [capacity reconciler](../../internal/controller/nvmedevice_controller.go) includes pre-upgrade assignments and collects deleted UIDs. The [agent check](../../internal/placementauth/reservation.go) verifies the exact commitment before setup and grants. See the [upgrade procedure](../content/using.md#upgrading-allocation-recovery) for the 2,048-entry limit and migration order.
 
 **Required invariants**
 
@@ -246,7 +247,7 @@ Use API interceptors to assert delete preconditions in [conditional deletion tes
 |---|---|---|
 | F34 | Hold agent startup. Submit kernel and SPDK partitions for one empty disk concurrently in both arrival orders | One backend wins. Other request remains unassigned or selects a compatible disk. No attempt to bind the losing backend |
 | F34 | Repeat with active backend empty, existing commitments pending, failing, terminating or cleaning up | No incompatible admission until safe release. Same-backend capacity remains usable |
-| F37 | Extend [F6](../../internal/controller/nvmepartition_controller_test.go) with two independent reconcilers, clients and mutex maps. Synchronize after both read 1 GiB free. Request two 700 MiB volumes | Exactly one reservation and assignment, at most 1 GiB committed throughout |
+| F37 | Extend [F6](../../internal/controller/nvmepartition_controller_test.go) with two independent reconcilers and clients. Synchronize after both read 1 GiB free. Request two 700 MiB volumes | Exactly one reservation and assignment, at most 1 GiB committed throughout |
 | F37 | Exercise rounding boundaries, identical request retries, replacement UIDs, competing devices, changed claim and leader loss after each write | No duplicate reservation, overcommit or grant lacking a valid reservation. Restart converges without freeing uncertain storage |
 | F37 | Repeat with independent manager processes in the isolated lab during handoff and delayed cleanup | Observe every reservation transition and actual backend allocation. No interval violates either invariant |
 

@@ -19,12 +19,13 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
-	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/util/retry"
@@ -43,10 +44,6 @@ type NVMePartitionReconciler struct {
 	client.Client
 	APIReader client.Reader
 	Scheme    *runtime.Scheme
-
-	// The manager deployment uses leader election, so one active reconciler owns
-	// these locks. Each lock is held until its partition assignment is persisted.
-	deviceLocks sync.Map
 }
 
 type placementCandidate struct {
@@ -62,23 +59,11 @@ func (r *NVMePartitionReconciler) reader() client.Reader {
 	return r.Client
 }
 
-func (r *NVMePartitionReconciler) deviceLock(serialNumber string) *sync.Mutex {
-	lock, _ := r.deviceLocks.LoadOrStore(serialNumber, &sync.Mutex{})
-	return lock.(*sync.Mutex)
-}
-
-func requestedBackend(partition *storagev1alpha1.NVMePartition) string {
-	if partition.Spec.TargetBackend == "" {
-		return "spdk"
-	}
-	return partition.Spec.TargetBackend
-}
-
 func deviceCanHostPartition(device *storagev1alpha1.NVMeDevice, partition *storagev1alpha1.NVMePartition) bool {
-	if device.Status.State != storagev1alpha1.NVMeDeviceStateClaimed || device.Status.ClaimRef == nil {
+	if !device.DeletionTimestamp.IsZero() || device.Status.State != storagev1alpha1.NVMeDeviceStateClaimed || device.Status.ClaimRef == nil {
 		return false
 	}
-	backend := requestedBackend(partition)
+	backend := placementauth.Backend(partition)
 	return device.Status.ActiveBackend == "" || device.Status.ActiveBackend == backend
 }
 
@@ -107,14 +92,6 @@ func liveClaimOwnsDevice(
 	return claim.UID == ref.UID && claim.DeletionTimestamp.IsZero() && claim.Status.Active &&
 		claim.Status.MatchedDevice == device.Name && claim.Status.NodeName == device.Spec.NodeName &&
 		claim.Spec.SerialNumber == device.Spec.SerialNumber, nil
-}
-
-func availableCapacity(device *storagev1alpha1.NVMeDevice, partitions []storagev1alpha1.NVMePartition) (int64, error) {
-	usedBytes, err := allocatedCapacityForDevice(partitions, device.Spec.SerialNumber)
-	if err != nil {
-		return 0, err
-	}
-	return max(device.Spec.TotalCapacity.Value()-usedBytes, 0), nil
 }
 
 func (r *NVMePartitionReconciler) placementCandidates(
@@ -158,15 +135,15 @@ func (r *NVMePartitionReconciler) placementCandidates(
 		if !owned {
 			continue
 		}
-		freeBytes, err := availableCapacity(device, partitions.Items)
+		usage, err := inspectUsage(device, partitions.Items)
 		if err != nil {
 			return nil, err
 		}
-		if freeBytes >= requestedBytes {
+		if usage.permits(device, placementauth.Backend(partition), requestedBytes) {
 			candidates = append(candidates, placementCandidate{
 				key:       client.ObjectKeyFromObject(device),
 				serial:    device.Spec.SerialNumber,
-				freeBytes: freeBytes,
+				freeBytes: device.Spec.TotalCapacity.Value() - usage.used,
 			})
 		}
 	}
@@ -179,107 +156,189 @@ func (r *NVMePartitionReconciler) placementCandidates(
 	return candidates, nil
 }
 
-func (r *NVMePartitionReconciler) reserveCandidate(
-	ctx context.Context,
-	partitionKey client.ObjectKey,
-	candidate placementCandidate,
-	requestedBytes int64,
-) (bool, error) {
-	lock := r.deviceLock(candidate.serial)
-	lock.Lock()
-	defer lock.Unlock()
+// A pin is written with the partition's resourceVersion. Only one candidate can
+// win. Its device write is valid at exactly the pinned version, even if a
+// delayed manager resumes after the pin has been retired.
+func (r *NVMePartitionReconciler) setIntent(ctx context.Context, p *storagev1alpha1.NVMePartition, intent *storagev1alpha1.ReservationIntent) error {
+	base := p.DeepCopy()
+	p.Status.ReservationIntent = intent
+	p.Status.PlacementFingerprint = ""
+	meta.RemoveStatusCondition(&p.Status.Conditions, placementauth.ConditionType)
+	if err := r.Status().Patch(ctx, p, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
+	}
+	if intent != nil && (p.Status.ReservationIntent == nil || *p.Status.ReservationIntent != *intent) {
+		return fmt.Errorf("reservation intent was not persisted, verify the NVMePartition CRD")
+	}
+	return nil
+}
 
-	assigned := false
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		reader := r.reader()
-		var partition storagev1alpha1.NVMePartition
-		if err := reader.Get(ctx, partitionKey, &partition); err != nil {
-			return client.IgnoreNotFound(err)
-		}
-		if partition.Spec.NodeName != "" || !partition.DeletionTimestamp.IsZero() {
-			assigned = partition.Spec.NodeName != ""
-			return nil
-		}
+func (r *NVMePartitionReconciler) ready(ctx context.Context, d *storagev1alpha1.NVMeDevice) (bool, error) {
+	var node storagev1alpha1.RDMAStorageNode
+	if err := r.reader().Get(ctx, client.ObjectKey{Name: d.Spec.NodeName}, &node); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	return rdmahealth.Validate(&node, time.Now()) == nil && inventoryIsReady(&node), nil
+}
 
-		var device storagev1alpha1.NVMeDevice
-		if err := reader.Get(ctx, candidate.key, &device); err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil
-			}
-			return err
+func (r *NVMePartitionReconciler) admit(ctx context.Context, p *storagev1alpha1.NVMePartition, d *storagev1alpha1.NVMeDevice) (bool, error) {
+	if !deviceCanHostPartition(d, p) {
+		return false, nil
+	}
+	if owned, err := liveClaimOwnsDevice(ctx, r.reader(), d); err != nil || !owned {
+		return false, err
+	}
+	if ready, err := r.ready(ctx, d); err != nil || !ready {
+		return false, err
+	}
+	var partitions storagev1alpha1.NVMePartitionList
+	if err := r.reader().List(ctx, &partitions); err != nil {
+		return false, err
+	}
+	usage, err := inspectUsage(d, partitions.Items)
+	if err != nil {
+		return false, err
+	}
+	entry, err := placementauth.Reservation(p, d)
+	if err != nil || !usage.permits(d, entry.Backend, entry.Bytes) {
+		return false, err
+	}
+	intent := &storagev1alpha1.ReservationIntent{DeviceName: d.Name, DeviceUID: string(d.UID), DeviceVersion: d.ResourceVersion}
+	if p.Status.ReservationIntent == nil {
+		if err := r.setIntent(ctx, p, intent); err != nil {
+			return false, err
 		}
-		if device.Spec.SerialNumber != candidate.serial || !deviceCanHostPartition(&device, &partition) {
-			return nil
-		}
-		owned, err := liveClaimOwnsDevice(ctx, reader, &device)
-		if err != nil {
-			return err
-		}
-		if !owned {
-			return nil
-		}
-		var rdmaNode storagev1alpha1.RDMAStorageNode
-		if err := reader.Get(ctx, client.ObjectKey{Name: device.Spec.NodeName}, &rdmaNode); err != nil {
-			return err
-		}
-		if err := rdmahealth.Validate(&rdmaNode, time.Now()); err != nil || !inventoryIsReady(&rdmaNode) {
-			return nil
-		}
+	} else if *intent != *p.Status.ReservationIntent {
+		return false, fmt.Errorf("stale reservation intent for partition %s", p.Name)
+	}
+	base := d.DeepCopy()
+	d.Status.Reservations = append(d.Status.Reservations, usage.seed...)
+	d.Status.Reservations = append(d.Status.Reservations, entry)
+	d.Status.FreeCapacity = *resource.NewQuantity(d.Spec.TotalCapacity.Value()-usage.used-entry.Bytes, resource.BinarySI)
+	if err := r.Status().Patch(ctx, d, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return false, err
+	}
+	if !slices.Contains(d.Status.Reservations, entry) {
+		return false, fmt.Errorf("reservation was not persisted, verify the NVMeDevice CRD")
+	}
+	return true, nil
+}
 
-		var partitions storagev1alpha1.NVMePartitionList
-		if err := reader.List(ctx, &partitions); err != nil {
+// Revoke any in-flight authorization by changing the partition version before
+// removing a pending entry. An assigned partition never reaches this path.
+func (r *NVMePartitionReconciler) withdraw(ctx context.Context, p *storagev1alpha1.NVMePartition, d *storagev1alpha1.NVMeDevice, index int) error {
+	pin := *p.Status.ReservationIntent
+	if !pin.Cancelling {
+		pin.Cancelling = true
+		if err := r.setIntent(ctx, p, &pin); err != nil {
 			return err
 		}
-		freeBytes, err := availableCapacity(&device, partitions.Items)
-		if err != nil {
-			return err
-		}
-		if freeBytes < requestedBytes {
-			return nil
-		}
+	}
+	base := d.DeepCopy()
+	d.Status.Reservations = slices.Delete(d.Status.Reservations, index, index+1)
+	if err := r.Status().Patch(ctx, d, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
+	}
+	return r.setIntent(ctx, p, nil)
+}
 
-		partition.Spec.NodeName = device.Spec.NodeName
-		partition.Spec.ParentDeviceSerialNumber = device.Spec.SerialNumber
-		partition.Spec.ClaimRef = &storagev1alpha1.NVMeDeviceClaimReference{
-			Namespace: device.Status.ClaimRef.Namespace,
-			Name:      device.Status.ClaimRef.Name,
-			UID:       device.Status.ClaimRef.UID,
-		}
-		fingerprint := placementauth.Fingerprint(
-			partition.UID,
-			partition.Spec.NodeName,
-			partition.Spec.ParentDeviceSerialNumber,
-			partition.Spec.ClaimRef,
-		)
-		statusBase := partition.DeepCopy()
-		partition.Status.PlacementFingerprint = fingerprint
-		meta.SetStatusCondition(&partition.Status.Conditions, metav1.Condition{
-			Type:               placementauth.ConditionType,
-			Status:             metav1.ConditionTrue,
-			ObservedGeneration: partition.Generation + 1,
-			Reason:             "ManagerSelectedPlacement",
-			Message:            "The management controller authorized this exact node, device, and claim placement",
-		})
-		if err := r.Status().Patch(ctx, &partition, client.MergeFrom(statusBase)); err != nil {
-			return err
-		}
-		// A status-subresource response contains the server's still-unassigned
-		// spec. Restore the authorized selection before the spec update while
-		// retaining the resource version returned by the status patch.
-		partition.Spec.NodeName = device.Spec.NodeName
-		partition.Spec.ParentDeviceSerialNumber = device.Spec.SerialNumber
-		partition.Spec.ClaimRef = &storagev1alpha1.NVMeDeviceClaimReference{
-			Namespace: device.Status.ClaimRef.Namespace,
-			Name:      device.Status.ClaimRef.Name,
-			UID:       device.Status.ClaimRef.UID,
-		}
-		if err := r.Update(ctx, &partition); err != nil {
-			return err
-		}
-		assigned = true
-		return nil
+func (r *NVMePartitionReconciler) publish(ctx context.Context, p *storagev1alpha1.NVMePartition, d *storagev1alpha1.NVMeDevice) (bool, error) {
+	selection := p.Spec
+	selection.NodeName = d.Spec.NodeName
+	selection.ParentDeviceSerialNumber = d.Spec.SerialNumber
+	selection.ClaimRef = d.Status.ClaimRef.DeepCopy()
+	projected := p.DeepCopy()
+	projected.Spec = selection
+	if err := placementauth.VerifyReservation(projected, d); err != nil {
+		return false, err
+	}
+	base := p.DeepCopy()
+	p.Status.PlacementFingerprint = placementauth.Fingerprint(p.UID, selection.NodeName, selection.ParentDeviceSerialNumber, selection.ClaimRef)
+	meta.SetStatusCondition(&p.Status.Conditions, metav1.Condition{
+		Type: placementauth.ConditionType, Status: metav1.ConditionTrue, ObservedGeneration: p.Generation + 1,
+		Reason: "ManagerSelectedPlacement", Message: "The management controller reserved this exact device and claim placement",
 	})
-	return assigned, err
+	if err := r.Status().Patch(ctx, p, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return false, err
+	}
+	p.Spec = selection
+	if err := r.Update(ctx, p); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (r *NVMePartitionReconciler) complete(ctx context.Context, p *storagev1alpha1.NVMePartition) (bool, error) {
+	pin := p.Status.ReservationIntent
+	var d storagev1alpha1.NVMeDevice
+	err := r.reader().Get(ctx, client.ObjectKey{Name: pin.DeviceName}, &d)
+	if apierrors.IsNotFound(err) || (err == nil && string(d.UID) != pin.DeviceUID) {
+		return false, r.setIntent(ctx, p, nil)
+	}
+	if err != nil {
+		return false, err
+	}
+	index := slices.IndexFunc(d.Status.Reservations, func(e storagev1alpha1.DeviceReservation) bool { return e.PartitionUID == string(p.UID) })
+	if index < 0 {
+		// Once the version changes a late admission against it must conflict.
+		if d.ResourceVersion != pin.DeviceVersion {
+			return false, r.setIntent(ctx, p, nil)
+		}
+		if pin.Cancelling {
+			return false, fmt.Errorf("inconsistent withdrawal for partition %s", p.Name)
+		}
+		ok, err := r.admit(ctx, p, &d)
+		if !ok || err != nil {
+			return false, err
+		}
+		return r.complete(ctx, p)
+	}
+	owned, err := liveClaimOwnsDevice(ctx, r.reader(), &d)
+	if err != nil {
+		return false, err
+	}
+	expected, identityErr := placementauth.Reservation(p, &d)
+	if pin.Cancelling || !owned || !deviceCanHostPartition(&d, p) || identityErr != nil || d.Status.Reservations[index] != expected {
+		return false, r.withdraw(ctx, p, &d, index)
+	}
+	if ready, err := r.ready(ctx, &d); err != nil || !ready {
+		return false, err
+	}
+	return r.publish(ctx, p, &d)
+}
+
+func (r *NVMePartitionReconciler) place(ctx context.Context, p *storagev1alpha1.NVMePartition) (bool, error) {
+	if p.Spec.NodeName != "" || !p.DeletionTimestamp.IsZero() {
+		return true, nil
+	}
+	if p.Status.ReservationIntent != nil {
+		return r.complete(ctx, p)
+	}
+	requested, err := capacity.RoundUp(p.Spec.Size.Value())
+	if err != nil {
+		return false, err
+	}
+	candidates, err := r.placementCandidates(ctx, p, requested)
+	if err != nil {
+		return false, err
+	}
+	for _, candidate := range candidates {
+		var d storagev1alpha1.NVMeDevice
+		if err := r.reader().Get(ctx, candidate.key, &d); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		if d.Spec.SerialNumber != candidate.serial {
+			continue
+		}
+		ok, err := r.admit(ctx, p, &d)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return r.complete(ctx, p)
+		}
+	}
+	return false, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -299,47 +358,22 @@ func (r *NVMePartitionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 // Reconcile assigns unassigned NVMePartitions to optimal RDMAStorageNodes based on available free capacity.
 func (r *NVMePartitionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := logf.FromContext(ctx)
-
-	var partition storagev1alpha1.NVMePartition
-	if err := r.Get(ctx, req.NamespacedName, &partition); err != nil {
+	done := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var p storagev1alpha1.NVMePartition
+		if err := r.reader().Get(ctx, req.NamespacedName, &p); err != nil {
+			return err
+		}
+		var err error
+		done, err = r.place(ctx, &p)
+		return err
+	})
+	if err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-
-	// We only care about partitions that haven't been assigned a node yet.
-	if partition.Spec.NodeName != "" {
-		return ctrl.Result{}, nil
-	}
-
-	logger.Info("Finding suitable NVMeDevice for NVMePartition", "partition", partition.Name, "requestedSize", partition.Spec.Size.String())
-	requestedBytes, err := capacity.RoundUp(partition.Spec.Size.Value())
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("invalid NVMePartition capacity %q: %w", partition.Spec.Size.String(), err)
-	}
-	candidates, err := r.placementCandidates(ctx, &partition, requestedBytes)
-	if err != nil {
-		logger.Error(err, "Unable to calculate fresh NVMeDevice capacity")
-		return ctrl.Result{}, err
-	}
-	if len(candidates) == 0 {
-		logger.Info("No suitable NVMeDevice found with enough free capacity", "partition", partition.Name)
-		// Requeue periodically in case a new device is claimed or capacity frees up.
+	if !done {
+		logf.FromContext(ctx).V(1).Info("Waiting for compatible NVMeDevice capacity", "partition", req.NamespacedName)
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
-
-	partitionKey := client.ObjectKeyFromObject(&partition)
-	for _, candidate := range candidates {
-		assigned, err := r.reserveCandidate(ctx, partitionKey, candidate, requestedBytes)
-		if err != nil {
-			logger.Error(err, "Unable to reserve NVMeDevice capacity", "partition", partition.Name, "device", candidate.serial)
-			return ctrl.Result{}, err
-		}
-		if assigned {
-			logger.Info("Assigned NVMePartition to NVMeDevice", "partition", partition.Name, "device", candidate.serial)
-			return ctrl.Result{}, nil
-		}
-	}
-
-	logger.Info("NVMeDevice capacity changed before reservation", "partition", partition.Name)
-	return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	return ctrl.Result{}, nil
 }

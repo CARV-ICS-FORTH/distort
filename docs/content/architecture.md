@@ -58,7 +58,7 @@ graph TD
     csiattach -->|"Requests access for a node"| attachment
     attachment -->|"Grant or revoke host access"| agent
     agent -->|"Reports AccessReady"| attachment
-    mgmt -->|"2. Reconciles & Schedules Node"| crd1
+    mgmt -->|"2. Reserves device capacity and assigns node"| crd1
     crd1 -->|"3. Triggers Watch"| agent
     agent -->|"4. Slices & Exports Fabric Target"| hw
     csinode -->|"5. Connects after attachment is ready"| hw
@@ -89,7 +89,7 @@ At the core of DISTORT's declarative model are five Custom Resource Definitions 
 ### 1. NVMe Management Layer
 
 This layer is responsible for physical device discovery, disk partitioning, and target exports. It comprises:
-* **NVMe-Management-Controller:** Deployed as a centralized replica, it handles administration and placement logic. It reconciles `NVMeDeviceClaim` objects, allowing cluster administrators to claim specific disks by serial number. When an `NVMePartition` is requested without a pre-assigned node, this controller selects the optimal `RDMAStorageNode` based on available free capacity.
+* **NVMe-Management-Controller:** Deployed as a centralized replica, it handles administration and placement logic. It reconciles `NVMeDeviceClaim` objects, allowing cluster administrators to claim specific disks by serial number. When an `NVMePartition` is requested without a pre-assigned node, this controller selects the optimal `RDMAStorageNode` based on available free capacity. It commits the backend and rounded bytes on the device before authorizing placement. The agent checks that commitment before provisioning. See the [placement protocol](/internals/#52-partition-placement-reconciler).
 * **NVMe-Node-Agent:** Deployed as a DaemonSet across storage-providing nodes. It performs continuous discovery by scanning the PCIe bus for NVMe controllers and reporting active RDMA-capable NICs. Its execution loop watches for `NVMePartition` CRDs assigned to its resident node, slicing the physical media and configuring the targets.
 
 ### 2. CSI Layer (Kubernetes Bridge)
@@ -140,6 +140,6 @@ Consumer-side ownership is also explicit. The chart declares `attachRequired: tr
 
 ## Current capability boundary
 
-DISTORT is under active development. The implemented path includes claimed-device authorization, namespace-safe volume identity, durable single-writer attachment ownership, transactional SPDK startup, exact SPDK and kernel target checks, ext4/XFS detection and formatting, fail-safe CSI request/path validation, and readiness-aware RDMA and NVMe inventory placement. Important remaining production work includes durable capacity reservation across leadership overlap, CSI conformance, and final hardware recovery and fencing evidence.
+DISTORT is under active development. The implemented path includes claimed-device authorization, namespace-safe volume identity, durable single-writer attachment ownership, transactional SPDK startup, exact SPDK and kernel target checks, ext4/XFS detection and formatting, fail-safe CSI request/path validation, and readiness-aware RDMA and NVMe inventory placement. Important remaining production work includes live validation of reservations during leadership handoff, CSI conformance, and final hardware recovery and fencing evidence.
 
 For controller-by-controller behavior and recovery details, see [Project Internals](/internals/). For the prioritized defect ledger and release gates, see [Review Findings](/review-findings/).

@@ -69,6 +69,24 @@ type NVMeDeviceSpec struct {
 	NUMANode int `json:"numaNode,omitempty"`
 }
 
+// MaxDeviceReservations keeps the bounded status list below the API object size limit.
+const MaxDeviceReservations = 2048
+
+// DeviceReservation commits rounded capacity and a backend to one partition lifetime.
+type DeviceReservation struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	PartitionUID string `json:"partitionUID"`
+	// +kubebuilder:validation:Enum=kernel;spdk
+	Backend string `json:"backend"`
+	// +kubebuilder:validation:Minimum=4194304
+	// +kubebuilder:validation:MultipleOf=4194304
+	Bytes int64 `json:"bytes"`
+	// Identity binds the partition, device incarnation, PCI slot, node, serial and exact claim.
+	// +kubebuilder:validation:Pattern=`^[a-f0-9]{64}$`
+	Identity string `json:"identity"`
+}
+
 // NVMeDeviceStatus defines the observed state of NVMeDevice.
 type NVMeDeviceStatus struct {
 	// State represents the current lifecycle state of the device.
@@ -82,6 +100,13 @@ type NVMeDeviceStatus struct {
 
 	// FreeCapacity is the remaining unallocated capacity on the device.
 	FreeCapacity resource.Quantity `json:"freeCapacity,omitempty"`
+
+	// Reservations includes pending placements and remains charged through cleanup.
+	// +kubebuilder:validation:MaxItems=2048
+	// +listType=map
+	// +listMapKey=partitionUID
+	// +optional
+	Reservations []DeviceReservation `json:"reservations,omitempty"`
 
 	// ActiveBackend tracks which target technology currently owns this controller ("spdk", "kernel", or "none").
 	// +optional

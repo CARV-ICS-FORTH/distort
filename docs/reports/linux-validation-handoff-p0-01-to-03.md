@@ -1,14 +1,34 @@
-# Linux validation handoff for P0-01 through P0-07
+# Linux validation handoff for P0-01 through P0-08
 
-**17 December 2026.** The local `dev` branch contains P0-01 through P0-06. The P0-07 source, tests and generated device CRD are still in the working tree. Checking out `136f5e6` alone omits cold cleanup. See the [implementation and evidence table](p0-remediation-plan.md#implementation-and-evidence) for the commit sequence and remaining gates.
+**17 December 2026.** The local `dev` branch contains P0-01 through P0-07. The P0-08 source, tests and both generated CRDs are in the working tree. Checking out `1b2fc7c` alone omits reservations. See the [implementation and evidence table](p0-remediation-plan.md#implementation-and-evidence) for the commit sequence and remaining gates.
 
-- **Next development task** is [P0-08](p0-remediation-plan.md#p0-08-backend-and-capacity-reservations). Start F34 and F37 with independent clients in envtest.
-- **Host-only validation** starts at [section 2](#2-run-native-checks-on-amd64-linux). It requires no cluster. The focused race run passed, including the F30/F31 API subtest. All five selected controller specs passed.
-- **Hardware sign-off** remains open for all seven packages. Sections 3–5 require the guarded disposable lab. Use a clean candidate containing P0-07 and record the actual commit and image ID. Check the target CPU compatibility issue under P0-04 first.
+- **Next development task** is [P0-09](p0-remediation-plan.md#p0-09-staging-mount-integrity). Start with F35 on the CSI node path.
+- **Host-only validation** starts at [section 2](#2-run-native-checks-on-amd64-linux). It requires no cluster. The focused race run passed, including the F30/F31 API subtest. The P0-08 race run passed all 13 selected controller specs.
+- **Hardware sign-off** remains open for all eight packages. Sections 3–5 require the guarded disposable lab. Use a clean candidate containing P0-08 and record the actual commit and image ID. Check the target CPU compatibility issue under P0-04 first.
 
 ## Local validation record
 
-### P0-07 working tree
+### P0-08 working tree
+
+Two envtest clients paused after reading an empty 1 GiB device. The original
+scheduler admitted both requests in all three cases. With the new scheduler
+the losing manager never published a placement. Both reads of the committed
+device after the first and second reconciles returned the same version.
+
+| First request | Competing request | Before | After |
+|---|---|---|---|
+| Kernel 64 MiB | SPDK 64 MiB | Both authorized | One kernel reservation |
+| SPDK 64 MiB | Kernel 64 MiB | Both authorized | One SPDK reservation |
+| SPDK 700 MiB | SPDK 700 MiB | 1,400 MiB assigned | One 700 MiB reservation |
+
+The interrupted-write cases lost the reply after each of the pin, device,
+authorization and assignment writes. A fresh client recovered one 68 MiB
+entry for a 65 MiB request, leaving 956 MiB. The agent refused invalid
+commitments before setup. See [F34 and F37](../content/local-testing.md#p0-08-backend-and-capacity-checks)
+for reproduction and pending process and hardware checks. Upgrade both
+CRDs and verify migration before starting new agents.
+
+### P0-07 at `1b2fc7c`
 
 **17 December 2026.** Local changes based on P0-06 commit
 `136f5e6` passed Linux builds, lint, host tests, envtest, the race suite,
@@ -153,8 +173,8 @@ umask 077
 unset KUBECONFIG LOCAL_KUBECONFIG KUBECTL VAGRANT_NODES TEST_ENV_SKIP_IMAGE_BUILD
 unset DISTORT_RUN_KNOWN_FAILURES DISTORT_FINDING DISTORT_F26 DISTORT_F27 E2E_ARGS
 git status --short
-test -f internal/agent/spdk_cleanup.go
-test -f internal/agent/plugins/cleanup_test.go
+test -f internal/controller/reservations.go
+test -f internal/placementauth/reservation.go
 RUN_DIR=$(mktemp -d "$HOME/distort-linux-XXXXXXXX")
 echo "$RUN_DIR"
 run_logged() {
@@ -167,8 +187,8 @@ git status --short > "$RUN_DIR/checkout.txt"
 run_logged host make test-ci
 KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)"
 export KUBEBUILDER_ASSETS
-run_logged focused go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|42)' ./internal/agent/... ./internal/controller ./internal/csi
-run_logged api go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F26 || F27 || F29 || F32 || F33'
+run_logged focused go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|34|37|42)' ./internal/agent/... ./internal/controller ./internal/csi
+run_logged api go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F26 || F27 || F29 || F32 || F33 || F34 || F37'
 grep -F -- '--- PASS: TestF30F31ConditionalDelete/envtest ' "$RUN_DIR/focused.log"
 grep -E 'Ran [1-9][0-9]* of [0-9]+ Specs' "$RUN_DIR/api.log"
 git diff --check
@@ -186,7 +206,7 @@ The lab targets overwrite the checkout’s `kubeconfig.yaml`. Use a separate che
 
 ```bash
 test -z "$(git status --porcelain)"
-git ls-files --error-unmatch internal/agent/spdk_cleanup.go internal/agent/plugins/cleanup_test.go
+git ls-files --error-unmatch internal/controller/reservations.go internal/placementauth/reservation.go
 export LOCAL_KUBECONFIG="$PWD/kubeconfig.yaml"
 export KUBECONFIG="$LOCAL_KUBECONFIG"
 export TEST_ENV_IMAGE_TAG="p0-$(git rev-parse --short=12 HEAD)"
@@ -211,6 +231,8 @@ kubectl -n distort-system get pods -l app.kubernetes.io/component=agent \
 kubectl get crd nvmepartitions.storage.distort.io -o yaml > "$RUN_DIR/partition-crd.yaml"
 kubectl get crd nvmedevices.storage.distort.io -o yaml > "$RUN_DIR/device-crd.yaml"
 grep -F spdkBindingFingerprint "$RUN_DIR/device-crd.yaml"
+grep -F 'reservations:' "$RUN_DIR/device-crd.yaml"
+grep -F 'reservationIntent:' "$RUN_DIR/partition-crd.yaml"
 ```
 
 Confirm all three agents use the checkout's image. Check the CSI controller can read device claims across namespaces. Follow the [upgrade order](../content/using.md#upgrading-allocation-recovery) for the CRDs, RBAC and binaries. Check the installed CRD for `allocationPhase`, `Initializing`, `Initialized`, `initializationRequired`, `initializationDurationMillis`, GPT GUIDs and byte boundaries. A stock or cached SPDK target cannot perform the new initialization. Once SPDK starts during a test, verify `rpc_get_methods` includes `distort_lvol_initialize` using the provider agent's `/opt/spdk/scripts/rpc.py`. Check the image build log if the method is missing.
@@ -254,7 +276,7 @@ grep -E 'F26 (verified|minimum SPDK|after remount)' "$RUN_DIR/f26.log"
 
 Require two passing backend specs and eight completed cycles in total. Each backend covers ext4→ext4 and XFS→XFS at 432 MiB, plus ext4→XFS and XFS→ext4 at 352 MiB. Verify overlap using the kernel disk GUID, offsets and lengths or a positive SPDK reuse lower bound on the same thick store. Require every byte of C to read as zero before formatting, no old file after mount, and unchanged B and C hashes after remount. See the [F26 procedure](../content/local-testing.md#p0-03-reuse-isolation-checks).
 
-**D. P0-04 through P0-07.** Use independent fixtures and save the evidence from each run before resetting. The host scenario IDs below also identify manual lab procedures. A Ginkgo label alone will not exercise them.
+**D. P0-04 through P0-08.** Use independent fixtures and save the evidence from each run before resetting. The host scenario IDs below also identify manual lab procedures. A Ginkgo label alone will not exercise them.
 
 | Procedure | Required observation |
 |---|---|
@@ -262,6 +284,7 @@ Require two passing backend specs and eight completed cycles in total. Each back
 | [F30 and F31 conditional deletion](../content/local-testing.md#p0-05-conditional-deletion-checks) | Check F4, sidecar retries and garbage collection. Replacement objects, host access and data survive stale requests. |
 | [F32 claim drain](../content/local-testing.md#p0-06-claim-drain-checks) | Trace writer I/O, explicit detach, ACL removal, exact storage deletion and last device release across namespaces. Repeat with an agent outage. |
 | [F33 cold teardown](../content/local-testing.md#p0-07-cold-spdk-cleanup-checks) | Confirm a live binding fingerprint first. Delete the last volume with a stopped target and repeat after agent restart. Independently reload the store, check sibling data and rerun F5 and F17. |
+| [F34 and F37 reservations](../content/local-testing.md#p0-08-backend-and-capacity-checks) | Capture device versions, manager handoff, backend calls and rounded capacity through delayed cleanup. |
 
 ## 5. Separate fault runs and sign-off
 

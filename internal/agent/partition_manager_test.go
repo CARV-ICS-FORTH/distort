@@ -233,6 +233,23 @@ func newPartitionManagerClient(t *testing.T, objects ...client.Object) client.Cl
 			hasRDMANode = true
 		}
 	}
+	// Model the manager's persisted reservation for existing placement fixtures.
+	for _, obj := range objects {
+		device, ok := obj.(*storagev1alpha1.NVMeDevice)
+		if !ok || device.Status.Reservations != nil {
+			continue
+		}
+		for _, other := range objects {
+			part, ok := other.(*storagev1alpha1.NVMePartition)
+			if !ok || part.Spec.ParentDeviceSerialNumber != device.Spec.SerialNumber ||
+				(!placementauth.IsAuthorized(part) && !recordedAllocation(part)) {
+				continue
+			}
+			if entry, err := placementauth.Reservation(part, device); err == nil {
+				device.Status.Reservations = append(device.Status.Reservations, entry)
+			}
+		}
+	}
 	if !hasRDMANode {
 		rdmaNode := &storagev1alpha1.RDMAStorageNode{
 			ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
@@ -528,6 +545,17 @@ func TestPartitionManagerRequiresManagerAuthorizationForMatchingLiveClaim(t *tes
 		t.Fatalf("authorization condition = %#v, want False/PlacementNotAuthorized", condition)
 	}
 
+	entry, err := placementauth.Reservation(&actual, device)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := testClient.Get(t.Context(), client.ObjectKeyFromObject(device), device); err != nil {
+		t.Fatal(err)
+	}
+	device.Status.Reservations = []storagev1alpha1.DeviceReservation{entry}
+	if err := testClient.Status().Update(t.Context(), device); err != nil {
+		t.Fatal(err)
+	}
 	authorizeTestPlacement(&actual)
 	if err := testClient.Status().Update(context.Background(), &actual); err != nil {
 		t.Fatal(err)
@@ -862,9 +890,23 @@ func TestF30AgentSerializesGrants(t *testing.T) {
 			ctx := t.Context()
 			part, a := f31Objects()
 			manager, placed, _, _ := guardFixture(t)
+			part.Spec.Size = placed.Spec.Size
+			part.Spec.TargetBackend = placed.Spec.TargetBackend
 			part.Spec.ClaimRef = placed.Spec.ClaimRef
 			part.Spec.NodeName = placed.Spec.NodeName
 			part.Spec.ParentDeviceSerialNumber = placed.Spec.ParentDeviceSerialNumber
+			var d storagev1alpha1.NVMeDevice
+			if err := manager.Get(ctx, client.ObjectKey{Name: "disk"}, &d); err != nil {
+				t.Fatal(err)
+			}
+			entry, err := placementauth.Reservation(part, &d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.Status.Reservations = append(d.Status.Reservations, entry)
+			if err := manager.Status().Update(ctx, &d); err != nil {
+				t.Fatal(err)
+			}
 			live := part.DeepCopy()
 			switch scenario {
 			case "changed fingerprint":
@@ -888,7 +930,7 @@ func TestF30AgentSerializesGrants(t *testing.T) {
 				t.Fatal(err)
 			}
 			backend := &recordingHostAccessBackend{}
-			err := manager.reconcileAttachmentAccess(ctx, part, backend)
+			err = manager.reconcileAttachmentAccess(ctx, part, backend)
 			if scenario != "grant" {
 				for _, host := range backend.hosts {
 					if host != "" {

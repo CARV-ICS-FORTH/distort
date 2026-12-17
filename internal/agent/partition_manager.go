@@ -378,6 +378,9 @@ func (p *PartitionManager) verifyDeviceOwner(ctx context.Context, partition *sto
 		return nil, fmt.Errorf("NVMeDevice %s is owned by a different claim", device.Name)
 	}
 
+	if err := placementauth.VerifyReservation(partition, &device); err != nil {
+		return nil, err
+	}
 	return &device, nil
 }
 

@@ -501,7 +501,7 @@ Important status fields:
 
 - `Available`, `Claimed` or `Unavailable`;
 - the exact owning claim namespace, name, and immutable UID;
-- remaining free capacity;
+- remaining free capacity and `reservations` keyed by partition UID;
 - active backend, such as `spdk` or `kernel`;
 - `spdkBindingFingerprint` for same-boot cleanup after a verified userspace binding.
 
@@ -550,6 +550,7 @@ Its spec contains:
 Its status contains:
 
 - lifecycle state;
+- the manager’s `reservationIntent` and placement fingerprint;
 - immutable external/backend identity and opaque CSI volume handle;
 - exact backend volume path;
 - NQN;
@@ -611,7 +612,8 @@ publishes a generation-aware `Bound` condition and patches status and
 finalizers with conflict-safe ownership checks.
 
 Claim ownership itself is explicit: the device status stores the claim namespace,
-name, and UID, and deletion releases the device only when that UID still matches.
+name and UID. Deletion waits for dependent partitions and outstanding device
+reservations. The claim cannot move to another device while reservations remain.
 
 ### 5.2 Partition placement reconciler
 
@@ -619,22 +621,31 @@ File: `internal/controller/nvmepartition_controller.go`
 
 This reconciler handles `NVMePartition` objects with an empty `spec.nodeName`.
 
-It:
+The manager ranks devices by free bytes. It checks inventory and RDMA
+health, exact live claim ownership, backend compatibility and rounded
+capacity again before committing a decision. A request that cannot fit
+is retried after five seconds.
 
-1. lists all devices;
-2. considers only devices owned by an exact active live claim;
-3. requires fresh RDMA and NVMe inventory health for the node;
-4. excludes devices with a different recorded `status.activeBackend`;
-5. calculates free capacity from persisted assignments;
-6. selects the device with the greatest free capacity;
-7. revalidates the device, claim, node health, and capacity while reserving;
-8. writes the node name, parent serial number, and claim reference into the partition spec.
+1. An optimistic status write sets `NVMePartition.status.reservationIntent`
+   to one device name, UID and resource version. Two managers attempting
+   different placements for the same request compete on this write.
+2. A conditional write against that exact device version appends the UID,
+   backend, rounded bytes and identity digest to `NVMeDevice.status.reservations`.
+   The digest binds the partition UID, node, serial, claim, device name,
+   device UID and PCI address. Other admissions against that version now fail.
+3. The manager rechecks ownership, readiness and the commitment. It records
+   the placement fingerprint and authorization for the next generation,
+   then fills in the immutable node, serial and claim fields in the spec.
+4. The provider verifies the exact reservation before setup and access grants.
+   An absent or contradictory record blocks provisioning.
 
-If no device fits, it requeues after five seconds. A per-device mutex
-serializes the final check and assignment within one manager process.
-Independent managers can read the same free capacity before either writes
-its assignment. [P0-08](/review-findings/#storage-safety-work-in-development)
-tracks that race (F37) and conflicting backend assignments (F34).
+A restart resumes from the persisted intent. An unchanged device version
+allows a pending write to retry. A newer version with no entry fences the
+old attempt. To withdraw a committed but unassigned request, the manager
+first marks it as cancelling and clears authorization. That partition
+version change prevents a delayed assignment. The manager then removes
+the device entry and clears the intent. Assigned volumes remain charged
+through failure and deletion.
 
 This is a “most free bytes” scheduler. It does not currently account for:
 
@@ -647,15 +658,18 @@ This is a “most free bytes” scheduler. It does not currently account for:
 
 File: `internal/controller/nvmedevice_controller.go`
 
-This controller calculates:
+Each device can hold at most 2,048 reservations. The reconciler sums
+reservations and any pre-upgrade assignments missing from the list, counting
+each UID once. It rounds each request up to 4 MiB and reports the remaining
+allocatable bytes, with a minimum of zero.
 
-```text
-free capacity = advertised allocatable capacity - sum(rounded capacity of assigned partitions)
-```
-
-It watches both `NVMeDevice` and `NVMePartition`. A partition event is mapped back to its parent device so capacity is recalculated.
-
-This is accounting based on Kubernetes objects, not a measurement of SPDK allocation metadata or the on-disk partition table. Correctness therefore depends on keeping Kubernetes lifecycle and external cleanup synchronized.
+The controller reads the device and then lists partitions directly from
+the API server. It removes missing UIDs only after partition deletion,
+including finalizer cleanup. It seeds compatible pre-upgrade assignments
+with matching ownership and manager authorization or existing backend
+evidence. It does not reconstruct a missing commitment for a partition
+with a new placement intent. A concurrent device change invalidates the
+entire status write. Physical allocation verification remains with the agent.
 
 ### 5.4 RDMA storage node reconciler
 
@@ -872,11 +886,9 @@ The SPDK backend:
 8. creates or discovers an lvol;
 9. creates an NVMe-oF transport, subsystem, namespace, and listener.
 
-Only one backend should own a physical controller at a time. The agent
-records `NVMeDevice.status.activeBackend` after setup. Until then, the
-scheduler can see an empty field even when a partition has already been
-assigned. The SPDK binding fingerprint verifies controller identity during
-cleanup. It does not reserve the backend for pending requests.
+Pending reservations constrain the backend even before the agent sets
+`NVMeDevice.status.activeBackend`. After the last SPDK volume is removed,
+the retained userspace binding continues to exclude kernel placement.
 
 ### 7.2 SPDK JSON-RPC
 

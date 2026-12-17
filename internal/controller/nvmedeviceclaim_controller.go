@@ -144,6 +144,9 @@ func (r *NVMeDeviceClaimReconciler) releaseDevice(ctx context.Context, claim *st
 	if !claimOwnsDevice(claim, device) {
 		return nil
 	}
+	if len(device.Status.Reservations) != 0 {
+		return fmt.Errorf("waiting for reservations on device %s before releasing ownership", device.Name)
+	}
 	base := device.DeepCopy()
 	device.Status.ClaimRef = nil
 	if deviceIsPresent(device) {
@@ -183,6 +186,8 @@ func (r *NVMeDeviceClaimReconciler) finalizeClaim(ctx context.Context, claim *st
 			if !apierrors.IsNotFound(err) {
 				return ctrl.Result{}, err
 			}
+		} else if claimOwnsDevice(claim, &device) && len(device.Status.Reservations) != 0 {
+			return ctrl.Result{RequeueAfter: claimDeleteInterval}, nil
 		} else if err := r.releaseDevice(ctx, claim, &device); err != nil {
 			logger.Error(err, "Unable to free NVMeDevice status", "device", device.Name)
 			return ctrl.Result{}, err
@@ -206,6 +211,15 @@ func (r *NVMeDeviceClaimReconciler) finalizeClaim(ctx context.Context, claim *st
 	return ctrl.Result{}, r.Patch(ctx, claim, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
+func reservedElsewhere(claim *storagev1alpha1.NVMeDeviceClaim, matching, present []*storagev1alpha1.NVMeDevice) *storagev1alpha1.NVMeDevice {
+	for _, old := range matching {
+		if claimOwnsDevice(claim, old) && len(old.Status.Reservations) != 0 && (len(present) != 1 || present[0].UID != old.UID) {
+			return old
+		}
+	}
+	return nil
+}
+
 func (r *NVMeDeviceClaimReconciler) reconcileClaimBinding(ctx context.Context, claim *storagev1alpha1.NVMeDeviceClaim) (ctrl.Result, error) {
 	logger := logf.FromContext(ctx)
 	var deviceList storagev1alpha1.NVMeDeviceList
@@ -226,6 +240,10 @@ func (r *NVMeDeviceClaimReconciler) reconcileClaimBinding(ctx context.Context, c
 		}
 	}
 
+	if old := reservedElsewhere(claim, matching, present); old != nil {
+		return ctrl.Result{RequeueAfter: claimRequeueInterval}, r.updateClaimStatus(ctx, claim, false, old.Name, old.Spec.NodeName,
+			metav1.ConditionFalse, "ReservedDeviceUnavailable", "Existing reservations prevent moving this claim to another device")
+	}
 	if len(present) == 0 {
 		logger.Info("No available matching NVMeDevice found", "serial", claim.Spec.SerialNumber)
 		if err := r.updateClaimStatus(ctx, claim, false, claim.Status.MatchedDevice, claim.Status.NodeName,

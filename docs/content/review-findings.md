@@ -46,8 +46,8 @@ hardware workflow.
 
 ## Storage safety work in development
 
-As of 17 December 2026, P0-01 through P0-06 are committed on the local
-development branch. P0-07 has passed local tests in the working tree.
+As of 17 December 2026, P0-01 through P0-07 are committed on the local
+development branch. P0-08 has passed local tests in the working tree.
 The [coverage table](/testing/#p0-storage-safety-coverage) links the host
 regressions to the outstanding hardware checks for each package. None of
 these changes has full lab sign-off. The released 0.5 image predates them.
@@ -56,12 +56,14 @@ The changes verify physical ownership, preserve existing allocations,
 clear new ones before use and check the exported namespace. They also
 protect replacement objects from stale CSI requests, allow a terminating
 claim to drain and verify the original SPDK store during cold cleanup.
+The manager reserves rounded bytes and a backend before assignment.
+F34 and F37 passed locally with independent clients. Process overlap
+and provider behavior still need [lab verification](/local-testing/#p0-08-backend-and-capacity-checks).
 Review the [upgrade procedure](/using/#upgrading-allocation-recovery)
 before evaluating this code.
 
 | Remaining package | Evidence required |
 |---|---|
-| P0-08 · F34 and F37 | Prevent conflicting backend choices and overcommit across independent managers. |
 | P0-09 · F35 | Reject publication when staging mounts are missing or point to the wrong device. |
 | P0-10 · F25 and F36 | Prove that the previous writer loses I/O before the replacement gains access on both backends. |
 | P0-11 · F44 and F50 | Verify data and ownership through provider failure and Kubernetes metadata restoration. |

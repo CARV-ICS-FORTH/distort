@@ -187,6 +187,9 @@ spec:
             - size
             type: object
             x-kubernetes-validations:
+            - message: assigned placement cannot be removed
+              rule: '!has(oldSelf.nodeName) || (has(self.nodeName) && has(self.parentDeviceSerialNumber)
+                && has(self.claimRef))'
             - message: nodeName, parentDeviceSerialNumber, and claimRef must either
                 all be omitted or all be set by the scheduler
               rule: (!has(self.nodeName) && !has(self.parentDeviceSerialNumber) &&
@@ -351,6 +354,28 @@ spec:
               portalPort:
                 description: 'PortalPort is the RDMA port (default: 4420).'
                 type: integer
+              reservationIntent:
+                description: ReservationIntent records the manager's selection before
+                  the device write.
+                properties:
+                  cancelling:
+                    description: Cancelling fences publication before withdrawing
+                      an unassigned reservation.
+                    type: boolean
+                  deviceName:
+                    minLength: 1
+                    type: string
+                  deviceUID:
+                    minLength: 1
+                    type: string
+                  deviceVersion:
+                    minLength: 1
+                    type: string
+                required:
+                - deviceName
+                - deviceUID
+                - deviceVersion
+                type: object
               spdkBaseBdev:
                 description: SPDKBaseBdev is the exact SPDK namespace bdev backing
                   the logical volume.

@@ -18,8 +18,7 @@ package controller
 
 import (
 	"context"
-	"fmt"
-	"math"
+	"slices"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -31,33 +30,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	storagev1alpha1 "distort/api/v1alpha1"
-	"distort/internal/capacity"
 )
-
-func allocatedCapacityForDevice(partitions []storagev1alpha1.NVMePartition, serialNumber string) (int64, error) {
-	usedCapacity := int64(0)
-	for i := range partitions {
-		partition := &partitions[i]
-		if partition.Spec.ParentDeviceSerialNumber != serialNumber {
-			continue
-		}
-		allocatedBytes, err := capacity.RoundUp(partition.Spec.Size.Value())
-		if err != nil {
-			return 0, fmt.Errorf("NVMePartition %s/%s has invalid capacity %q: %w",
-				partition.Namespace, partition.Name, partition.Spec.Size.String(), err)
-		}
-		if usedCapacity > math.MaxInt64-allocatedBytes {
-			return 0, fmt.Errorf("allocated capacity overflow for device serial %s", serialNumber)
-		}
-		usedCapacity += allocatedBytes
-	}
-	return usedCapacity, nil
-}
 
 // NVMeDeviceReconciler reconciles a NVMeDevice object
 type NVMeDeviceReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
 }
 
 // +kubebuilder:rbac:groups=storage.distort.io,resources=nvmedevices,verbs=get;list;watch;create;update;patch;delete
@@ -66,43 +45,46 @@ type NVMeDeviceReconciler struct {
 // +kubebuilder:rbac:groups=storage.distort.io,resources=nvmepartitions,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
-// Reconcile recalculates FreeCapacity on the NVMeDevice by deducting assigned NVMePartitions.
+// Reconcile reads the device BEFORE the uncached partition list. A reservation
+// can be collected only after the UID disappears (including cleanup finalizers).
+// A concurrent admission changes the device version and fences this entire write.
 func (r *NVMeDeviceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := logf.FromContext(ctx)
 
 	var device storagev1alpha1.NVMeDevice
-	if err := r.Get(ctx, req.NamespacedName, &device); err != nil {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	if err := reader.Get(ctx, req.NamespacedName, &device); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// Calculate free capacity by iterating over NVMePartitions assigned to this device
 	var partitionList storagev1alpha1.NVMePartitionList
-	if err := r.List(ctx, &partitionList); err != nil {
+	if err := reader.List(ctx, &partitionList); err != nil {
 		logger.Error(err, "Unable to list NVMePartitions for free capacity calculation")
 		return ctrl.Result{}, err
 	}
 
-	totalCapacity := device.Spec.TotalCapacity.Value()
-	usedCapacity, err := allocatedCapacityForDevice(partitionList.Items, device.Spec.SerialNumber)
+	base := device.DeepCopy()
+	live := make(map[string]bool, len(partitionList.Items))
+	for i := range partitionList.Items {
+		live[string(partitionList.Items[i].UID)] = true
+	}
+	device.Status.Reservations = slices.DeleteFunc(device.Status.Reservations, func(e storagev1alpha1.DeviceReservation) bool { return !live[e.PartitionUID] })
+	usage, err := inspectUsage(&device, partitionList.Items)
 	if err != nil {
-		logger.Error(err, "Could not calculate NVMeDevice free capacity", "device", device.Name)
 		return ctrl.Result{}, err
 	}
-
-	freeCapacity := max(totalCapacity-usedCapacity,
-		// Should not happen if scheduling is correct
-		0)
-
-	// Update the device status only if it changed
-	newFreeCapacity := *resource.NewQuantity(freeCapacity, resource.BinarySI)
-	if device.Status.FreeCapacity.Cmp(newFreeCapacity) != 0 {
-		base := device.DeepCopy()
-		device.Status.FreeCapacity = newFreeCapacity
-		if err := r.Status().Patch(ctx, &device, client.MergeFrom(base)); err != nil {
-			logger.Error(err, "Failed to update NVMeDevice Status with FreeCapacity")
+	free := device.Spec.TotalCapacity.Value() - usage.used
+	if !usage.blocked && free >= 0 && len(device.Status.Reservations)+len(usage.seed) <= storagev1alpha1.MaxDeviceReservations {
+		device.Status.Reservations = append(device.Status.Reservations, usage.seed...)
+	}
+	device.Status.FreeCapacity = *resource.NewQuantity(max(free, 0), resource.BinarySI)
+	if device.Status.FreeCapacity.Cmp(base.Status.FreeCapacity) != 0 || !slices.Equal(device.Status.Reservations, base.Status.Reservations) {
+		if err := r.Status().Patch(ctx, &device, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return ctrl.Result{}, err
 		}
-		logger.Info("Updated NVMeDevice FreeCapacity", "device", device.Name, "newFreeCapacity", newFreeCapacity.String())
 	}
 
 	return ctrl.Result{}, nil
@@ -113,7 +95,13 @@ func (r *NVMeDeviceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Map changes in NVMePartition to the corresponding NVMeDevice parent
 	mapFn := func(ctx context.Context, obj client.Object) []reconcile.Request {
 		partition, ok := obj.(*storagev1alpha1.NVMePartition)
-		if !ok || partition.Spec.ParentDeviceSerialNumber == "" {
+		if !ok {
+			return nil
+		}
+		if pin := partition.Status.ReservationIntent; pin != nil {
+			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: pin.DeviceName}}}
+		}
+		if partition.Spec.ParentDeviceSerialNumber == "" {
 			return nil
 		}
 		var deviceList storagev1alpha1.NVMeDeviceList

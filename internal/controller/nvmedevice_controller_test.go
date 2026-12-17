@@ -158,7 +158,9 @@ var _ = Describe("NVMeDevice capacity reconciliation", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "capacity-negative", Namespace: namespace},
 			Spec:       assignedSpec("-1Gi", "capacity-serial"),
 		}}
-		used, err := allocatedCapacityForDevice(partitions, "capacity-serial")
+		device := &storagev1alpha1.NVMeDevice{}
+		device.Spec.SerialNumber = "capacity-serial"
+		used, err := inspectUsage(device, partitions)
 		Expect(err).To(HaveOccurred())
 		Expect(used).To(BeZero())
 	})

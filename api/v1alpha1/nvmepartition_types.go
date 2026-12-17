@@ -39,6 +39,7 @@ const (
 // NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
 
 // NVMePartitionSpec defines the desired state of NVMePartition.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.nodeName) || (has(self.nodeName) && has(self.parentDeviceSerialNumber) && has(self.claimRef))",message="assigned placement cannot be removed"
 // +kubebuilder:validation:XValidation:rule="(!has(self.nodeName) && !has(self.parentDeviceSerialNumber) && !has(self.claimRef)) || (has(self.nodeName) && has(self.parentDeviceSerialNumber) && has(self.claimRef))",message="nodeName, parentDeviceSerialNumber, and claimRef must either all be omitted or all be set by the scheduler"
 // +kubebuilder:validation:XValidation:rule="!has(self.targetOptions) || !('spdk-core-mask' in self.targetOptions) || !has(self.targetBackend) || self.targetBackend == 'spdk'",message="spdk-core-mask is supported only by the spdk backend"
 type NVMePartitionSpec struct {
@@ -106,6 +107,20 @@ type NVMePartitionSpec struct {
 	TargetOptions map[string]string `json:"targetOptions,omitempty"`
 }
 
+// ReservationIntent pins one admission attempt to a single device revision.
+// A delayed admission write cannot succeed once that revision has changed.
+type ReservationIntent struct {
+	// +kubebuilder:validation:MinLength=1
+	DeviceName string `json:"deviceName"`
+	// +kubebuilder:validation:MinLength=1
+	DeviceUID string `json:"deviceUID"`
+	// +kubebuilder:validation:MinLength=1
+	DeviceVersion string `json:"deviceVersion"`
+	// Cancelling fences publication before withdrawing an unassigned reservation.
+	// +optional
+	Cancelling bool `json:"cancelling,omitempty"`
+}
+
 // NVMePartitionStatus defines the observed state of NVMePartition.
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.allocationPhase) || (has(self.allocationPhase) && (self.allocationPhase == oldSelf.allocationPhase || (oldSelf.allocationPhase == 'Planned' && self.allocationPhase in ['Preparing','Creating']) || (oldSelf.allocationPhase == 'Preparing' && self.allocationPhase == 'Creating') || (oldSelf.allocationPhase == 'Creating' && self.allocationPhase == 'Verified') || (oldSelf.allocationPhase == 'Verified' && self.allocationPhase == 'Initializing') || (oldSelf.allocationPhase == 'Initializing' && self.allocationPhase == 'Initialized') || (oldSelf.allocationPhase == 'Initialized' && self.allocationPhase == 'Publishing')))",message="allocation phase cannot be reset or skip verification"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.externalID) || has(self.externalID)) && (!has(oldSelf.volumeID) || has(self.volumeID))",message="preserve allocation ownership"
@@ -116,6 +131,10 @@ type NVMePartitionSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.initializationRequired) || (has(self.allocationPhase) && ((self.allocationPhase in ['Initialized','Publishing']) == has(self.initializationDurationMillis)) && (self.allocationPhase == 'Publishing' || (!has(self.nqn) && !has(self.portalIP) && !has(self.portalPort) && self.state != 'Exported')))",message="persist initialization before publication"
 // +kubebuilder:validation:XValidation:rule="!has(self.allocationPhase) || !(self.allocationPhase in ['Initializing','Initialized']) || has(self.initializationRequired)",message="legacy allocations cannot be initialized"
 type NVMePartitionStatus struct {
+	// ReservationIntent records the manager's selection before the device write.
+	// +optional
+	ReservationIntent *ReservationIntent `json:"reservationIntent,omitempty"`
+
 	// PlacementFingerprint binds the manager-authorized node, device, and claim
 	// selection to this exact NVMePartition UID.
 	// +kubebuilder:validation:Pattern=`^[a-f0-9]{64}$`

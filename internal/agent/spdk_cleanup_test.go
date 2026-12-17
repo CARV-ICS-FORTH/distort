@@ -112,6 +112,7 @@ func coldFixture(t *testing.T) (*PartitionManager, *storage.NVMePartition, *cold
 	device, err := p.verifyProvisioningAuthorization(ctx, part)
 	must(err)
 	device.Status.ActiveBackend = spdkTargetBackend
+	device.Status.Reservations[0].Backend = spdkTargetBackend
 	must(p.Status().Update(ctx, device))
 	must(p.Get(ctx, client.ObjectKeyFromObject(part), part))
 	part.Spec.TargetBackend = spdkTargetBackend

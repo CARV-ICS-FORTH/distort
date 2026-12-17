@@ -64,6 +64,71 @@ func (c *listRejectingClient) List(context.Context, client.ObjectList, ...client
 	return errors.New("cached list must not be used for placement")
 }
 
+// Pause after the uncached admission read, before either manager can write.
+// The second list follows the initial ranking pass.
+type admissionBarrier struct {
+	client.Reader
+	reads   int
+	ready   chan<- int
+	release chan struct{}
+	index   int
+}
+
+func (b *admissionBarrier) List(ctx context.Context, obj client.ObjectList, opts ...client.ListOption) error {
+	if err := b.Reader.List(ctx, obj, opts...); err != nil {
+		return err
+	}
+	if _, ok := obj.(*storagev1alpha1.NVMePartitionList); ok {
+		b.reads++
+		if b.reads == 2 {
+			b.ready <- b.index
+			select {
+			case <-b.release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	return nil
+}
+
+// Simulate leadership loss after the API server commits a write, before the
+// caller receives a reply. Restart with an independent, uncached client.
+type interruptedManager struct {
+	client.Client
+	stop, writes int
+}
+
+var errLostReply = errors.New("lost reservation write reply")
+
+func (m *interruptedManager) after(err error) error {
+	if err != nil {
+		return err
+	}
+	m.writes++
+	if m.writes == m.stop {
+		return errLostReply
+	}
+	return nil
+}
+
+func (m *interruptedManager) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	return m.after(m.Client.Update(ctx, obj, opts...))
+}
+
+func (m *interruptedManager) Status() client.SubResourceWriter {
+	return interruptedStatus{SubResourceWriter: m.Client.Status(), manager: m}
+}
+
+type interruptedStatus struct {
+	client.SubResourceWriter
+	manager *interruptedManager
+}
+
+func (w interruptedStatus) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	return w.manager.after(w.SubResourceWriter.Patch(ctx, obj, patch, opts...))
+}
+
 var _ = Describe("NVMePartition placement", func() {
 	const (
 		namespace           = "default"
@@ -509,6 +574,298 @@ var _ = Describe("NVMePartition placement", func() {
 			Expect(err).To(HaveOccurred(), test.name)
 		}
 	})
+
+	getPart := func(name string) *storagev1alpha1.NVMePartition {
+		var part storagev1alpha1.NVMePartition
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &part)).To(Succeed())
+		return &part
+	}
+	getDevice := func(name string) *storagev1alpha1.NVMeDevice {
+		var device storagev1alpha1.NVMeDevice
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name}, &device)).To(Succeed())
+		return &device
+	}
+	recount := func(name string) *storagev1alpha1.NVMeDevice {
+		manager := NVMeDeviceReconciler{Client: &listRejectingClient{Client: k8sClient}, APIReader: k8sClient}
+		_, err := manager.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Name: name}})
+		Expect(err).NotTo(HaveOccurred())
+		return getDevice(name)
+	}
+	interrupt := func(name string, stop int) {
+		manager := &interruptedManager{Client: k8sClient, stop: stop}
+		reconciler.Client = manager
+		_, err := reconcilePartition(name)
+		Expect(err).To(MatchError(errLostReply))
+		fresh, err := client.New(cfg, client.Options{Scheme: k8sClient.Scheme()})
+		Expect(err).NotTo(HaveOccurred())
+		reconciler = &NVMePartitionReconciler{Client: fresh, APIReader: fresh}
+	}
+	const disk = "reservation-disk"
+	const requestName = "reservation-request"
+	createDisk := func() {
+		createDeviceWithTotal(disk, "reserve-node", "reserve-serial", "1Gi", "1Gi", "", storagev1alpha1.NVMeDeviceStateClaimed)
+	}
+
+	DescribeTable("recovers each interrupted placement write", Label("F37"), func(stop int) {
+		createDisk()
+		createPartition(requestName, "65Mi", "spdk")
+		interrupt(requestName, stop)
+		p := getPart(requestName)
+		d := getDevice(disk)
+		Expect(p.Status.ReservationIntent).NotTo(BeNil())
+		Expect(p.Status.ReservationIntent.DeviceUID).To(Equal(string(d.UID)))
+		if stop == 4 {
+			Expect(p.Spec.NodeName).To(Equal("reserve-node"))
+		} else {
+			Expect(p.Spec.NodeName).To(BeEmpty())
+		}
+		if stop >= 3 {
+			Expect(p.Status.PlacementFingerprint).NotTo(BeEmpty())
+		} else {
+			Expect(p.Status.PlacementFingerprint).To(BeEmpty())
+		}
+		if stop == 1 {
+			Expect(d.Status.Reservations).To(BeEmpty())
+		} else {
+			Expect(d.Status.Reservations).To(HaveLen(1))
+			Expect(d.Status.Reservations[0].Bytes).To(Equal(int64(68 << 20)))
+			Expect(recount(disk).Status.FreeCapacity.Cmp(resource.MustParse("956Mi"))).To(BeZero())
+		}
+		GinkgoWriter.Printf("lost write %d: device version %s, entries %v, node %q\n", stop, d.ResourceVersion, d.Status.Reservations, p.Spec.NodeName)
+		for range 2 {
+			result, err := reconcilePartition(requestName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(BeZero())
+		}
+		p = getPart(requestName)
+		d = recount(disk)
+		Expect(placementauth.IsAuthorized(p)).To(BeTrue())
+		Expect(placementauth.VerifyReservation(p, d)).To(Succeed())
+		Expect(d.Status.Reservations).To(HaveLen(1))
+		Expect(d.Status.FreeCapacity.Cmp(resource.MustParse("956Mi"))).To(BeZero())
+		removed := p.DeepCopy()
+		removed.Spec.NodeName = ""
+		removed.Spec.ParentDeviceSerialNumber = ""
+		removed.Spec.ClaimRef = nil
+		Expect(apierrors.IsInvalid(k8sClient.Update(ctx, removed))).To(BeTrue())
+	}, Entry("pin", 1), Entry("device", 2), Entry("authorization", 3), Entry("assignment", 4))
+
+	It("rejects delayed admission after a version change and retries on a compatible disk", Label("F34", "F37"), func() {
+		createDisk()
+		createPartition(requestName, "65Mi", "kernel")
+		interrupt(requestName, 1)
+		p := getPart(requestName)
+		stale := getDevice(disk)
+		current := stale.DeepCopy()
+		current.Status.ActiveBackend = "spdk"
+		Expect(k8sClient.Status().Update(ctx, current)).To(Succeed())
+		createDevice("alternate", "alternate-node", "alternate-serial", "10Gi", "", storagev1alpha1.NVMeDeviceStateClaimed)
+		_, err := reconcilePartition(requestName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getPart(requestName).Status.ReservationIntent).To(BeNil())
+		_, err = reconcilePartition(requestName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(placementauth.VerifyReservation(getPart(requestName), getDevice("alternate"))).To(Succeed())
+		_, err = reconciler.admit(ctx, p, stale)
+		Expect(apierrors.IsConflict(err)).To(BeTrue())
+		Expect(getDevice(disk).Status.Reservations).To(BeEmpty())
+	})
+
+	It("does not grant a pending reservation to a replacement claim", Label("F37"), func() {
+		createDisk()
+		createPartition(requestName, "64Mi", "spdk")
+		interrupt(requestName, 2)
+		d := getDevice(disk)
+		key := client.ObjectKey{Namespace: namespace, Name: d.Status.ClaimRef.Name}
+		var old storagev1alpha1.NVMeDeviceClaim
+		Expect(k8sClient.Get(ctx, key, &old)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, &old)).To(Succeed())
+		replacement := &storagev1alpha1.NVMeDeviceClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: namespace, Labels: old.Labels},
+			Spec:       old.Spec,
+		}
+		Expect(k8sClient.Create(ctx, replacement)).To(Succeed())
+		replacement.Status = old.Status
+		Expect(k8sClient.Status().Update(ctx, replacement)).To(Succeed())
+		Expect(replacement.UID).NotTo(Equal(old.UID))
+		_, err := reconcilePartition(requestName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getPart(requestName).Spec.NodeName).To(BeEmpty())
+		Expect(getPart(requestName).Status.ReservationIntent).To(BeNil())
+		Expect(getDevice(disk).Status.Reservations).To(BeEmpty())
+	})
+
+	It("fences stale selections across devices and replacement UIDs", Label("F37"), func() {
+		createDisk()
+		createDevice("second-disk", "second-node", "second-serial", "10Gi", "", storagev1alpha1.NVMeDeviceStateClaimed)
+		createPartition(requestName, "65Mi", "kernel")
+		original := getPart(requestName)
+		stale := original.DeepCopy()
+		ok, err := reconciler.admit(ctx, original, getDevice(disk))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ok).To(BeTrue())
+		_, err = reconciler.admit(ctx, stale, getDevice("second-disk"))
+		Expect(apierrors.IsConflict(err)).To(BeTrue())
+		Expect(getDevice("second-disk").Status.Reservations).To(BeEmpty())
+		Expect(k8sClient.Delete(ctx, original)).To(Succeed())
+		createPartition(requestName, "65Mi", "spdk")
+		Expect(getPart(requestName).UID).NotTo(Equal(original.UID))
+		_, err = reconciler.complete(ctx, original)
+		Expect(apierrors.IsConflict(err)).To(BeTrue())
+		Expect(getPart(requestName).Spec.NodeName).To(BeEmpty())
+		Expect(recount(disk).Status.Reservations).To(BeEmpty())
+		_, err = reconcilePartition(requestName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(placementauth.VerifyReservation(getPart(requestName), getDevice("second-disk"))).To(Succeed())
+	})
+
+	It("withdraws an unassigned reservation before releasing a deleting claim", Label("F37", "F34"), func() {
+		createDisk()
+		createPartition(requestName, "64Mi", "spdk")
+		interrupt(requestName, 3)
+		before := getPart(requestName)
+		d := getDevice(disk)
+		claim := &storagev1alpha1.NVMeDeviceClaim{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: disk + "-claim", Namespace: namespace}, claim)).To(Succeed())
+		claim.Finalizers = []string{claimFinalizer}
+		Expect(k8sClient.Update(ctx, claim)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, claim)).To(Succeed())
+		claims := NVMeDeviceClaimReconciler{Client: k8sClient, APIReader: k8sClient}
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
+		result, err := claims.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).NotTo(BeZero())
+		Expect(getDevice(disk).Status.ClaimRef).NotTo(BeNil())
+		interrupt(requestName, 1)
+		Expect(getPart(requestName).Status.ReservationIntent.Cancelling).To(BeTrue())
+		_, err = reconciler.publish(ctx, before, d)
+		Expect(apierrors.IsConflict(err)).To(BeTrue())
+		interrupt(requestName, 1)
+		Expect(getDevice(disk).Status.Reservations).To(BeEmpty())
+		_, err = reconcilePartition(requestName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getPart(requestName).Status.ReservationIntent).To(BeNil())
+		Expect(getPart(requestName).Spec.NodeName).To(BeEmpty())
+		_, err = claims.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getDevice(disk).Status.ClaimRef).To(BeNil())
+	})
+
+	It("holds failed and terminating reservations until cleanup and preserves SPDK binding", Label("F34", "F37"), func() {
+		createDisk()
+		createPartition(requestName, "65Mi", "spdk")
+		interrupt(requestName, 2)
+		createPartition("other-backend", "4Mi", "kernel")
+		refuse := func() {
+			result, err := reconcilePartition("other-backend")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).NotTo(BeZero())
+			Expect(getPart("other-backend").Spec.NodeName).To(BeEmpty())
+		}
+		refuse()
+		_, err := reconcilePartition(requestName)
+		Expect(err).NotTo(HaveOccurred())
+		p := getPart(requestName)
+		p.Status.State = storagev1alpha1.NVMePartitionStateFailed
+		Expect(k8sClient.Status().Update(ctx, p)).To(Succeed())
+		refuse()
+		p.Finalizers = []string{"test.distort.io/hold"}
+		Expect(k8sClient.Update(ctx, p)).To(Succeed())
+		DeferCleanup(func() {
+			var current storagev1alpha1.NVMePartition
+			if k8sClient.Get(ctx, client.ObjectKeyFromObject(p), &current) == nil {
+				current.Finalizers = nil
+				Expect(k8sClient.Update(ctx, &current)).To(Succeed())
+			}
+		})
+		Expect(k8sClient.Delete(ctx, p)).To(Succeed())
+		refuse()
+		createPartition("compatible", "956Mi", "spdk")
+		_, err = reconcilePartition("compatible")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getPart("compatible").Spec.NodeName).NotTo(BeEmpty())
+		Expect(recount(disk).Status.FreeCapacity.IsZero()).To(BeTrue())
+		Expect(k8sClient.Delete(ctx, getPart("compatible"))).To(Succeed())
+		Expect(recount(disk).Status.Reservations).To(HaveLen(1))
+		p = getPart(requestName)
+		p.Finalizers = nil
+		Expect(k8sClient.Update(ctx, p)).To(Succeed())
+		d := recount(disk)
+		Expect(d.Status.Reservations).To(BeEmpty())
+		d.Status.SPDKBindingFingerprint = strings.Repeat("a", 64)
+		Expect(k8sClient.Status().Update(ctx, d)).To(Succeed())
+		refuse()
+	})
+
+	It("seeds legacy assignments once and never reconstructs a missing new commitment", Label("F37"), func() {
+		createDisk()
+		createPartition(requestName, "65Mi", "spdk")
+		_, err := reconcilePartition(requestName)
+		Expect(err).NotTo(HaveOccurred())
+		d := getDevice(disk)
+		d.Status.Reservations = nil
+		Expect(k8sClient.Status().Update(ctx, d)).To(Succeed())
+		Expect(recount(disk).Status.Reservations).To(BeEmpty())
+		p := getPart(requestName)
+		p.Status.ReservationIntent = nil // pre-upgrade status
+		Expect(k8sClient.Status().Update(ctx, p)).To(Succeed())
+		Expect(recount(disk).Status.Reservations).To(HaveLen(1))
+		d = recount(disk)
+		Expect(d.Status.Reservations).To(HaveLen(1))
+		Expect(placementauth.VerifyReservation(p, d)).To(Succeed())
+		Expect(d.Status.FreeCapacity.Cmp(resource.MustParse("956Mi"))).To(BeZero())
+	})
+
+	DescribeTable("serializes independent managers before agent startup", func(first, second, size string) {
+		createDeviceWithTotal("race-device", "race-node", "race-serial", "1Gi", "1Gi", "", storagev1alpha1.NVMeDeviceStateClaimed)
+		raceCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+		defer stop()
+		ready := make(chan int, 2)
+		var gates [2]chan struct{}
+		var results [2]chan error
+		names := []string{"race-first", "race-second"}
+		for i, backend := range []string{first, second} {
+			createPartition(names[i], size, backend)
+		}
+		for i, name := range names {
+			c, err := client.New(cfg, client.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			gates[i] = make(chan struct{})
+			results[i] = make(chan error, 1)
+			reader := &admissionBarrier{Reader: c, index: i, ready: ready, release: gates[i]}
+			manager := &NVMePartitionReconciler{Client: c, APIReader: reader}
+			go func() {
+				_, err := manager.Reconcile(raceCtx, reconcile.Request{NamespacedName: client.ObjectKey{Namespace: namespace, Name: name}})
+				results[i] <- err
+			}()
+		}
+		for range 2 {
+			var index int
+			Eventually(ready, 10*time.Second).Should(Receive(&index))
+			GinkgoWriter.Printf("manager %d read the empty 1Gi device\n", index)
+		}
+		for i, name := range names {
+			close(gates[i])
+			var err error
+			Eventually(results[i], 10*time.Second).Should(Receive(&err))
+			Expect(err).NotTo(HaveOccurred())
+			var part storagev1alpha1.NVMePartition
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &part)).To(Succeed())
+			GinkgoWriter.Printf("manager %d requested %s %s, assigned %q, authorized %t\n", i, part.Spec.TargetBackend, size, part.Spec.NodeName, placementauth.IsAuthorized(&part))
+			Expect(placementauth.IsAuthorized(&part)).To(Equal(i == 0))
+			Expect(part.Spec.NodeName).To(Equal([]string{"race-node", ""}[i]))
+			d := getDevice("race-device")
+			Expect(d.Status.Reservations).To(HaveLen(1))
+			Expect(d.Status.Reservations[0].PartitionUID).To(Equal(string(getPart(names[0]).UID)))
+			Expect(d.Status.Reservations[0].Backend).To(Equal(first))
+			Expect(d.Status.Reservations[0].Bytes).To(BeNumerically("<=", 1<<30))
+			GinkgoWriter.Printf("device version %s: %v\n", d.ResourceVersion, d.Status.Reservations)
+		}
+	},
+		Entry("kernel then SPDK", Label("F34"), "kernel", "spdk", "64Mi"),
+		Entry("SPDK then kernel", Label("F34"), "spdk", "kernel", "64Mi"),
+		Entry("two 700Mi requests", Label("F37"), "spdk", "spdk", "700Mi"),
+	)
 
 	It("never assigns concurrent reservations beyond device capacity", Label("release-gate", "capacity-concurrency"), func() {
 		createDeviceWithTotal("placement-one-device", "node-one", "serial-one", "1Gi", "1Gi", "", storagev1alpha1.NVMeDeviceStateClaimed)

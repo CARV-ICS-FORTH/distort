@@ -360,3 +360,51 @@ func TestF29StopsAtEachStorageBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestF34F37VerifyReservationBeforeSetup(t *testing.T) {
+	for _, test := range []string{"missing", "replaced", "wrong bytes", "mixed backend", "overcommitted", "lost during preflight"} {
+		t.Run(test, func(t *testing.T) {
+			p, part, b, m := guardFixture(t)
+			ctx := t.Context()
+			breakReservation := func() {
+				var d storagev1alpha1.NVMeDevice
+				if err := p.Get(ctx, client.ObjectKey{Name: "disk"}, &d); err != nil {
+					t.Fatal(err)
+				}
+				entry := d.Status.Reservations[0]
+				switch test {
+				case "replaced":
+					d.Status.Reservations[0].PartitionUID = "other"
+				case "wrong bytes":
+					d.Status.Reservations[0].Bytes += 4 << 20
+				case "mixed backend", "overcommitted":
+					entry.PartitionUID = "another"
+					if test == "mixed backend" {
+						entry.Backend = "spdk"
+					} else {
+						entry.Bytes = 1 << 30
+					}
+					d.Status.Reservations = append(d.Status.Reservations, entry)
+				default:
+					d.Status.Reservations = nil
+				}
+				if err := p.Status().Update(ctx, &d); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test == "lost during preflight" {
+				scan := p.probe.scan
+				p.probe.scan = func(policy discoveryPolicy) ([]HardwareNVMe, error) { breakReservation(); return scan(policy) }
+			} else {
+				breakReservation()
+			}
+			_, _ = p.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(part)})
+			if b.setupCalls.Load() != 0 || b.exportCalls.Load() != 0 || m.createCalls.Load() != 0 {
+				t.Fatal("invalid reservation reached the provider")
+			}
+			if _, err := p.verifyProvisioningAuthorization(ctx, part); err == nil {
+				t.Fatal("invalid reservation accepted")
+			}
+		})
+	}
+}

@@ -524,6 +524,43 @@ make test-e2e E2E_ARGS='-ginkgo.label-filter=F5'
 make test-e2e E2E_ARGS='-ginkgo.label-filter=F17'
 ```
 
+## P0-08 backend and capacity checks
+
+Run `make test` first to install envtest. Both checks run without a cluster.
+
+```bash
+go test -count=1 -race -v ./internal/agent -run '^TestF34F37'
+go test -count=1 -race -v ./internal/controller -run '^TestControllers$' -ginkgo.no-color -ginkgo.v -ginkgo.label-filter='F34 || F37'
+```
+
+The controller selection runs 13 specs. Look for two independent clients
+reading the same empty device before either writes. Each order of SPDK and
+kernel must leave only the first backend authorized. Two 700 MiB requests
+on 1 GiB must leave one entry. Check the UID, backend, bytes and device
+version after each result. A 65 MiB request must keep exactly 68 MiB through
+lost replies, retries and finalizer cleanup. The agent fixtures also remove
+a reservation during preflight and require zero setup calls.
+
+### Disposable lab checks for F34 and F37
+
+1. Use the guarded three-node lab and a clean candidate with the
+   [updated CRDs](/using/#upgrading-allocation-recovery). Save device,
+   partition and claim UIDs, resource versions, driver state and actual
+   allocatable bytes. Keep inventory and RDMA heartbeats fresh while
+   delaying provider setup.
+2. Race two backend choices on a fresh controller in both orders, resetting
+   only the disposable fixture between runs. Check that the losing request
+   cannot reach driver setup. Repeat with failed and terminating partitions.
+3. Exercise independent manager processes during leadership handoff. Request
+   two volumes that each fit but whose rounded sum exceeds capacity. Trace
+   the device, assignment, authorization and backend calls across each write.
+   Verify one winner and no transient overcommit or duplicate reservation.
+4. Interrupt cleanup, check sibling data and confirm bytes remain charged
+   until finalizer completion. Check that the last SPDK deletion retains
+   the binding. Record image IDs and manager logs with the storage inventory.
+
+These are manual hardware checks. The F34 and F37 labels select host specs.
+
 ## Manual end-to-end test
 
 This exercise claims a discovered device, dynamically provisions a volume, writes data, recreates the consumer Pod, and verifies persistence. It uses the kernel target backend; replace `kernel` with `spdk` only after resetting the lab because a physical controller cannot safely switch backends while allocations exist.
@@ -739,7 +776,7 @@ Keep destructive media, VFIO, SPDK, and NVMe-oF assertions in the isolated Vagra
 
 ## Validation history
 
-On 17 December 2026, the Linux host checks through P0-07 passed, including
+On 17 December 2026, the Linux host checks through P0-08 passed, including
 the focused controller and CSI envtest cases. The new hardware scenarios
 remain open. The older lab runs below and in the [test history](/testing/#historical-lab-results)
 predate the remediation work.

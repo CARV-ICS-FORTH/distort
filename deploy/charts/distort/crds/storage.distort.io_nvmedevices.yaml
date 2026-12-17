@@ -201,6 +201,43 @@ spec:
                   the device.
                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                 x-kubernetes-int-or-string: true
+              reservations:
+                description: Reservations includes pending placements and remains
+                  charged through cleanup.
+                items:
+                  description: DeviceReservation commits rounded capacity and a backend
+                    to one partition lifetime.
+                  properties:
+                    backend:
+                      enum:
+                      - kernel
+                      - spdk
+                      type: string
+                    bytes:
+                      format: int64
+                      minimum: 4194304
+                      multipleOf: 4194304
+                      type: integer
+                    identity:
+                      description: Identity binds the partition, device incarnation,
+                        PCI slot, node, serial and exact claim.
+                      pattern: ^[a-f0-9]{64}$
+                      type: string
+                    partitionUID:
+                      maxLength: 64
+                      minLength: 1
+                      type: string
+                  required:
+                  - backend
+                  - bytes
+                  - identity
+                  - partitionUID
+                  type: object
+                maxItems: 2048
+                type: array
+                x-kubernetes-list-map-keys:
+                - partitionUID
+                x-kubernetes-list-type: map
               spdkBindingFingerprint:
                 description: |-
                   SPDKBindingFingerprint records a verified userspace driver link for
