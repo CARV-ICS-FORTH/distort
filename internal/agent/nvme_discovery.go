@@ -202,9 +202,13 @@ func (inv *controllerInventory) unique(devices []HardwareNVMe) ([]HardwareNVMe, 
 }
 
 func scanControllers(policy discoveryPolicy) ([]HardwareNVMe, error) {
+	return scanControllersContext(context.Background(), policy)
+}
+
+func scanControllersContext(ctx context.Context, policy discoveryPolicy) ([]HardwareNVMe, error) {
 	policy.observed = newControllerInventory()
 	kernel, kerr := discoverKernelNVMeWithPolicy(policy)
-	spdk, serr := discoverSPDKNVMeWithPolicy(policy)
+	spdk, serr := discoverSPDKNVMeWithPolicy(ctx, policy)
 	devices, err := policy.observed.unique(append(kernel, spdk...))
 	if kerr != nil || serr != nil {
 		err = errors.Join(err, &NVMeDiscoveryError{Kernel: kerr, SPDK: serr})
@@ -418,8 +422,8 @@ type SpdkBdev struct {
 	DriverSpecific *spdkDriverSpecific `json:"driver_specific"`
 }
 
-func discoverSPDKNVMeWithPolicy(policy discoveryPolicy) ([]HardwareNVMe, error) {
-	if err := exec.Command("pidof", "nvmf_tgt").Run(); err != nil {
+func discoverSPDKNVMeWithPolicy(ctx context.Context, policy discoveryPolicy) ([]HardwareNVMe, error) {
+	if err := exec.CommandContext(ctx, "pidof", "nvmf_tgt").Run(); err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
 			return nil, nil
@@ -428,12 +432,12 @@ func discoverSPDKNVMeWithPolicy(policy discoveryPolicy) ([]HardwareNVMe, error) 
 	}
 
 	var bdevs []SpdkBdev
-	if err := plugins.CallSPDKRPC("bdev_get_bdevs", &bdevs); err != nil {
+	if err := plugins.CallSPDKRPCContext(ctx, "bdev_get_bdevs", &bdevs); err != nil {
 		return nil, err
 	}
 
 	if policy.provisioningPCI != "" {
-		if err := inspectSPDKUsers(bdevs, policy.provisioningPCI, plugins.GetLvstoreName); err != nil {
+		if err := inspectSPDKUsers(ctx, bdevs, policy.provisioningPCI, plugins.GetLvstoreName); err != nil {
 			return nil, err
 		}
 	}
@@ -442,7 +446,7 @@ func discoverSPDKNVMeWithPolicy(policy discoveryPolicy) ([]HardwareNVMe, error) 
 
 // A claimed primary must belong to the DISTORT lvol store. DISTORT never
 // uses another namespace. Check the original RPC records before filtering.
-func inspectSPDKUsers(bdevs []SpdkBdev, pci string, storeName func(context.Context, string) (string, error)) error {
+func inspectSPDKUsers(ctx context.Context, bdevs []SpdkBdev, pci string, storeName func(context.Context, string) (string, error)) error {
 	for _, bdev := range bdevs {
 		if bdev.DriverSpecific == nil || len(bdev.DriverSpecific.NVMe) != 1 {
 			continue
@@ -460,7 +464,7 @@ func inspectSPDKUsers(bdevs []SpdkBdev, pci string, storeName func(context.Conte
 		if ns.NSData.ID != primaryNamespaceID {
 			return fmt.Errorf("secondary SPDK namespace %s is in use", bdev.Name)
 		}
-		name, err := storeName(context.Background(), bdev.Name)
+		name, err := storeName(ctx, bdev.Name)
 		if err != nil {
 			return fmt.Errorf("inspect claimed bdev %s: %w", bdev.Name, err)
 		}

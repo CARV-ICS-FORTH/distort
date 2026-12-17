@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -92,6 +93,39 @@ var _ = Describe("NVMeDevice capacity reconciliation", func() {
 		actual, err := reconcileDevice()
 		Expect(err).NotTo(HaveOccurred())
 		Expect(actual.Status.FreeCapacity.Cmp(resource.MustParse("8Gi"))).To(Equal(0))
+	})
+
+	It("retains the SPDK binding and rounded capacity until the cleanup finalizer is released", Label("F33"), func() {
+		createDevice()
+		device, err := reconcileDevice()
+		Expect(err).NotTo(HaveOccurred())
+		fingerprint := strings.Repeat("a", 64)
+		device.Status.SPDKBindingFingerprint = fingerprint
+		const backend = "spdk"
+		device.Status.ActiveBackend = backend
+		Expect(k8sClient.Status().Update(ctx, &device)).To(Succeed())
+		part := &storagev1alpha1.NVMePartition{
+			ObjectMeta: metav1.ObjectMeta{Name: "capacity-a", Namespace: namespace, Finalizers: []string{"test.distort.io/hold-cleanup"}},
+			Spec:       assignedSpec("65Mi", "capacity-serial"),
+		}
+		part.Spec.TargetBackend = backend
+		Expect(k8sClient.Create(ctx, part)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, part)).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(part), part)).To(Succeed())
+		Expect(part.DeletionTimestamp).NotTo(BeNil())
+		held, err := reconcileDevice()
+		Expect(err).NotTo(HaveOccurred())
+		want := resource.MustParse("10Gi")
+		want.Sub(resource.MustParse("68Mi"))
+		Expect(held.Status.FreeCapacity.Cmp(want)).To(Equal(0))
+		Expect(held.Status.SPDKBindingFingerprint).To(Equal(fingerprint))
+		part.Finalizers = nil
+		Expect(k8sClient.Update(ctx, part)).To(Succeed())
+		free, err := reconcileDevice()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(free.Status.FreeCapacity.Cmp(device.Spec.TotalCapacity)).To(Equal(0))
+		Expect(free.Status.SPDKBindingFingerprint).To(Equal(fingerprint))
+		GinkgoWriter.Printf("terminating %s held %s free, after cleanup %s free\n", part.UID, held.Status.FreeCapacity.String(), free.Status.FreeCapacity.String())
 	})
 
 	It("clamps oversubscription at zero", func() {

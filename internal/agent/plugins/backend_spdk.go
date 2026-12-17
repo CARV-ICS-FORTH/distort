@@ -319,12 +319,19 @@ func isNVMeControllerAttached(ctx context.Context, deviceName string) (bool, err
 	if err := CallSPDKRPCContext(ctx, "bdev_nvme_get_controllers", &controllers); err != nil {
 		return false, err
 	}
+	if controllers == nil {
+		return false, fmt.Errorf("missing SPDK controller inventory")
+	}
+	found := false
 	for _, controller := range controllers {
+		if controller.Name == "" || (controller.Name == deviceName && found) {
+			return false, fmt.Errorf("incomplete or ambiguous SPDK controller inventory for %s", deviceName)
+		}
 		if controller.Name == deviceName {
-			return true, nil
+			found = true
 		}
 	}
-	return false, nil
+	return found, nil
 }
 
 func EnsureNVMeTransport(ctx context.Context) error {
@@ -477,6 +484,11 @@ func (s *SPDKBackend) inspectExport(ctx context.Context, nqn string) (*spdkSubsy
 	if sub == nil {
 		return nil, errSubsystemMissing
 	}
+	return s.validateSubsystem(sub)
+}
+
+func (s *SPDKBackend) validateSubsystem(sub *spdkSubsystem) (*spdkSubsystem, error) {
+	nqn, id := sub.NQN, s.id
 	if len(sub.Namespaces) != 1 {
 		return nil, fmt.Errorf("SPDK subsystem %s must expose exactly one namespace", nqn)
 	}
@@ -594,39 +606,70 @@ func (s *SPDKBackend) ReconcileHostAccess(ctx context.Context, nqn, hostNQN stri
 	return nil
 }
 
-func (s *SPDKBackend) UnexportVolume(ctx context.Context, nqn string) error {
-	klog.InfoS("Unexporting SPDK NVMe-oF target", "nqn", nqn)
-	subsystemExists := func() (bool, error) {
-		var subsystems []struct {
-			NQN string `json:"nqn"`
-		}
-		if err := CallSPDKRPCContext(ctx, "nvmf_get_subsystems", &subsystems); err != nil {
-			return false, fmt.Errorf("failed to list SPDK NVMe-oF subsystems: %w", err)
-		}
-		for _, subsystem := range subsystems {
-			if subsystem.NQN == nqn {
-				return true, nil
-			}
-		}
-		return false, nil
+// OpenForCleanup may start the daemon and reattach an already verified
+// userspace controller. It cannot change drivers, create storage or export.
+func (s *SPDKBackend) OpenForCleanup(ctx context.Context, binding DeviceBinding, options map[string]string, id VolumeIdentity) error {
+	if !binding.Userspace || binding.Name+"n1" != id.BaseBdev || id.VolumeStoreName != "lvs_"+id.BaseBdev {
+		return fmt.Errorf("SPDK cleanup requires the original userspace namespace")
 	}
-	found, err := subsystemExists()
+	if err := id.ValidateAllocation(true, id.VolumeName, id.CapacityBytes); err != nil {
+		return err
+	}
+	if err := s.SetupDevice(ctx, binding, options); err != nil {
+		return fmt.Errorf("recover SPDK controller for cleanup: %w", err)
+	}
+	_, err := cleanupLvol(ctx, id)
+	return err
+}
+
+// UnexportVolume requires the original allocation and closed access. A
+// missing export is safe only when the backing store was positively loaded.
+func (s *SPDKBackend) UnexportVolume(ctx context.Context, nqn string) error {
+	if nqn != volumeidentity.NQN(s.id.VolumeName) {
+		return fmt.Errorf("unexpected SPDK cleanup NQN %s", nqn)
+	}
+	lvol, err := cleanupLvol(ctx, s.id)
 	if err != nil {
 		return err
 	}
-	if !found {
-		return nil
+	sub, err := findSubsystem(ctx, nqn)
+	if err != nil || sub == nil {
+		return err
+	}
+	if lvol == nil || !sub.permitsOnly("") {
+		return fmt.Errorf("SPDK target %s has unverified storage or active access", nqn)
+	}
+	if _, err := s.validateSubsystem(sub); err != nil && !errors.Is(err, errListenerMissing) {
+		return err
 	}
 	deleteErr := CallSPDKRPCContext(ctx, "nvmf_delete_subsystem", nil, nqn)
-	found, verifyErr := subsystemExists()
-	if verifyErr != nil {
-		return fmt.Errorf("verify SPDK subsystem %s absence: %w", nqn, verifyErr)
+	if err := verifySubsystemAbsent(ctx, nqn); err != nil {
+		return errors.Join(err, deleteErr)
 	}
-	if found {
-		if deleteErr != nil {
-			return fmt.Errorf("failed to delete SPDK subsystem %s: %w", nqn, deleteErr)
-		}
+	return nil
+}
+
+func verifySubsystemAbsent(ctx context.Context, nqn string) error {
+	sub, err := findSubsystem(ctx, nqn)
+	if err != nil {
+		return fmt.Errorf("verify SPDK subsystem %s absence: %w", nqn, err)
+	}
+	if sub != nil {
 		return fmt.Errorf("SPDK subsystem %s still exists after deletion", nqn)
+	}
+	return nil
+}
+
+func (s *SPDKBackend) VerifyCleanup(ctx context.Context, id VolumeIdentity) error {
+	if err := verifySubsystemAbsent(ctx, volumeidentity.NQN(id.VolumeName)); err != nil {
+		return err
+	}
+	lvol, err := cleanupLvol(ctx, id)
+	if err != nil {
+		return err
+	}
+	if lvol != nil {
+		return fmt.Errorf("SPDK lvol %s remains in store %s", id.VolumeUUID, id.VolumeStoreUUID)
 	}
 	return nil
 }

@@ -40,7 +40,24 @@ func (p *PartitionManager) revokeAttachment(ctx context.Context, part *storage.N
 		return fmt.Errorf("backend %s cannot verify host revocation", b.Name())
 	}
 	request := plugins.Revocation{Volume: backendVolumeIdentity(part.Status), NQN: part.Status.NQN, HostNQN: a.Spec.HostNQN, PortalIP: part.Status.PortalIP, PortalPort: part.Status.PortalPort}
-	if err := revoker.RevokeHost(ctx, request); err != nil {
+	if target, ok := b.(cleanupTarget); ok {
+		err := p.withCleanupController(ctx, part, target, func(ctx context.Context, confirm func() error) error {
+			current, err := p.attachmentForPartition(ctx, part)
+			if err != nil {
+				return err
+			}
+			if current == nil || current.UID != a.UID || current.ResourceVersion != a.ResourceVersion {
+				return fmt.Errorf("attachment changed during SPDK recovery")
+			}
+			if err := revoker.RevokeHost(ctx, request); err != nil {
+				return err
+			}
+			return confirm()
+		})
+		if err != nil {
+			return err
+		}
+	} else if err := revoker.RevokeHost(ctx, request); err != nil {
 		return err
 	}
 	// A lost response leaves the original finalizer for another verified pass.

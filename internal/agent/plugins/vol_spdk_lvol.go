@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 
 	"distort/internal/capacity"
 )
@@ -221,175 +220,90 @@ func (s *SPDKLvolManager) CreateVolume(ctx context.Context, devicePath string, d
 	return identity, nil
 }
 
-type lvolSelector struct {
-	name    string
-	matches []int
-}
-
-func resolveLvolForDeletion(bdevs []spdkBdev, volumeName string, identity VolumeIdentity) (*spdkBdev, error) {
-	var selectors []lvolSelector
-	if identity.VolumeUUID != "" {
-		selectors = append(selectors, lvolSelector{"lvol UUID", matchingBdevs(bdevs, func(bdev spdkBdev) bool {
-			return bdev.Name == identity.VolumeUUID || bdev.UUID == identity.VolumeUUID
-		})})
+// cleanupLvol returns nil only for verified absence on the original, loaded
+// store. A UUID without its alias (or vice versa) is conflicting evidence.
+func cleanupLvol(ctx context.Context, id VolumeIdentity) (*spdkBdev, error) {
+	if err := id.ValidateAllocation(true, id.VolumeName, id.CapacityBytes); err != nil {
+		return nil, err
 	}
-	if identity.BackendVolumeID != "" {
-		selectors = append(selectors, lvolSelector{"backend volume ID", matchingBdevs(bdevs, func(bdev spdkBdev) bool {
-			return bdev.Name == identity.BackendVolumeID || slices.Contains(bdev.Aliases, identity.BackendVolumeID)
-		})})
-	}
-	if identity.VolumeStoreName != "" && identity.VolumeName != "" {
-		alias := identity.VolumeStoreName + "/" + identity.VolumeName
-		if alias != identity.BackendVolumeID {
-			selectors = append(selectors, lvolSelector{"lvstore/name alias", matchingBdevs(bdevs, func(bdev spdkBdev) bool {
-				return bdev.Name == alias || slices.Contains(bdev.Aliases, alias)
-			})})
-		}
-	}
-	// A legacy object can lack every backend identity if its status update was
-	// lost. Use the globally unique external name only as a last-resort selector;
-	// when an exact persisted selector exists, a broad suffix match could make an
-	// otherwise safe legacy deletion ambiguous because of another old same-named
-	// volume in a different lvstore.
-	if len(selectors) == 0 && volumeName != "" {
-		selectors = append(selectors, lvolSelector{"logical volume name", matchingBdevs(bdevs, func(bdev spdkBdev) bool {
-			if bdev.Name == volumeName {
-				return true
-			}
-			for _, alias := range bdev.Aliases {
-				if alias == volumeName || strings.HasSuffix(alias, "/"+volumeName) {
-					return true
-				}
-			}
-			return false
-		})})
-	}
-	if len(selectors) == 0 {
-		return nil, fmt.Errorf("SPDK lvol cleanup has no stable identifier")
-	}
-
-	foundIndex := -1
-	missing := false
-	for _, selector := range selectors {
-		if len(selector.matches) > 1 {
-			return nil, fmt.Errorf("%s resolves to %d SPDK lvols", selector.name, len(selector.matches))
-		}
-		if len(selector.matches) == 0 {
-			missing = true
-			continue
-		}
-		if foundIndex >= 0 && foundIndex != selector.matches[0] {
-			return nil, fmt.Errorf("persisted SPDK identifiers resolve to different lvols")
-		}
-		foundIndex = selector.matches[0]
-	}
-	if foundIndex < 0 {
-		return nil, nil
-	}
-	if missing {
-		return nil, fmt.Errorf("only some persisted SPDK identifiers resolve; refusing unsafe lvol deletion")
-	}
-	return &bdevs[foundIndex], nil
-}
-
-func validateLvolOwnership(candidate spdkBdev, stores []spdkLvstore, identity VolumeIdentity) error {
-	var store *spdkLvstore
-	for index := range stores {
-		matchesUUID := identity.VolumeStoreUUID != "" && stores[index].UUID == identity.VolumeStoreUUID
-		matchesName := identity.VolumeStoreName != "" && stores[index].Name == identity.VolumeStoreName
-		if matchesUUID || matchesName {
-			if store != nil && store.UUID != stores[index].UUID {
-				return fmt.Errorf("persisted lvstore identifiers resolve to different stores")
-			}
-			store = &stores[index]
-		}
-	}
-	if (identity.VolumeStoreUUID != "" || identity.VolumeStoreName != "") && store == nil {
-		return fmt.Errorf("persisted SPDK lvstore cannot be resolved while its lvol still exists")
-	}
-	if store != nil {
-		if identity.VolumeStoreUUID != "" && store.UUID != identity.VolumeStoreUUID {
-			return fmt.Errorf("SPDK lvstore UUID does not match persisted identity")
-		}
-		if identity.VolumeStoreName != "" && store.Name != identity.VolumeStoreName {
-			return fmt.Errorf("SPDK lvstore name does not match persisted identity")
-		}
-		if identity.BaseBdev != "" && store.BaseBdev != identity.BaseBdev {
-			return fmt.Errorf("SPDK lvstore base bdev %q does not match persisted %q", store.BaseBdev, identity.BaseBdev)
-		}
-		if candidate.DriverSpecific.Lvol != nil && candidate.DriverSpecific.Lvol.LvolStoreUUID != "" &&
-			store.UUID != candidate.DriverSpecific.Lvol.LvolStoreUUID {
-			return fmt.Errorf("SPDK lvol belongs to lvstore UUID %q, not %q", candidate.DriverSpecific.Lvol.LvolStoreUUID, store.UUID)
-		}
-	}
-	return nil
-}
-
-func (s *SPDKLvolManager) DeleteVolume(ctx context.Context, devicePath string, deviceName string, volumeName string, identity VolumeIdentity) error {
-	if identity.BaseBdev != "" {
-		if err := identity.ValidateAllocation(true, volumeName, identity.CapacityBytes); err != nil {
-			return err
-		}
-		if err := CallSPDKRPCContext(ctx, "bdev_wait_for_examine", nil); err != nil {
-			return err
-		}
+	if err := CallSPDKRPCContext(ctx, "bdev_wait_for_examine", nil); err != nil {
+		return nil, err
 	}
 	stores, err := listSPDKLvstores(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	bdevs, err := listSPDKBdevs(ctx)
 	if err != nil {
-		return fmt.Errorf("list SPDK bdevs before deleting %q: %w", volumeName, err)
+		return nil, err
 	}
-	candidate, err := resolveLvolForDeletion(bdevs, volumeName, identity)
+	candidate, err := cleanupCandidate(stores, bdevs, id)
 	if err != nil {
+		return nil, err
+	}
+	current, err := inspectLvol(stores, bdevs, id.BaseBdev, id.VolumeName)
+	if errors.Is(err, ErrVolumeAbsent) && candidate == nil && current.VolumeStoreUUID == id.VolumeStoreUUID && current.VolumeStoreName == id.VolumeStoreName {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("cannot verify original SPDK store %s on %s: %w", id.VolumeStoreUUID, id.BaseBdev, err)
+	}
+	if err := CompareAllocation(id, current); err != nil {
+		return nil, err
+	}
+	if candidate == nil || candidate.DriverSpecific.Lvol == nil || candidate.DriverSpecific.Lvol.BaseBdev != id.BaseBdev {
+		return nil, fmt.Errorf("cannot verify SPDK lvol %s on %s", id.VolumeUUID, id.BaseBdev)
+	}
+	return candidate, nil
+}
+
+func cleanupCandidate(stores []spdkLvstore, bdevs []spdkBdev, id VolumeIdentity) (*spdkBdev, error) {
+	for _, store := range stores {
+		if store.UUID == "" || store.BaseBdev == "" || store.Name == "" {
+			return nil, fmt.Errorf("incomplete SPDK store inventory")
+		}
+		if store.UUID == id.VolumeStoreUUID && (store.Name != id.VolumeStoreName || store.BaseBdev != id.BaseBdev) {
+			return nil, fmt.Errorf("store UUID %s belongs to a different namespace", store.UUID)
+		}
+	}
+	var candidate *spdkBdev
+	for i := range bdevs {
+		b := &bdevs[i]
+		if b.Name == "" || slices.Contains(b.Aliases, id.VolumeUUID) || slices.Contains(b.Aliases, id.BaseBdev) {
+			return nil, fmt.Errorf("incomplete or conflicting SPDK bdev inventory")
+		}
+		if b.Name == id.VolumeUUID || b.UUID == id.VolumeUUID {
+			if candidate != nil || b.Name != id.VolumeUUID || b.UUID != id.VolumeUUID || !slices.Contains(b.Aliases, id.BackendVolumeID) {
+				return nil, fmt.Errorf("conflicting SPDK lvol UUID %s or alias %s", id.VolumeUUID, id.BackendVolumeID)
+			}
+			candidate = b
+		}
+	}
+	return candidate, nil
+}
+
+func (s *SPDKLvolManager) DeleteVolume(ctx context.Context, _, _, volumeName string, id VolumeIdentity) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if identity.BaseBdev != "" {
-		current, err := inspectLvol(stores, bdevs, identity.BaseBdev, volumeName)
-		if candidate == nil && errors.Is(err, ErrVolumeAbsent) &&
-			current.VolumeStoreUUID == identity.VolumeStoreUUID && current.VolumeStoreName == identity.VolumeStoreName {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if err := CompareAllocation(identity, current); err != nil {
-			return err
-		}
+	if id.VolumeName != volumeName {
+		return fmt.Errorf("SPDK cleanup requires the original volume identity")
 	}
-	if candidate == nil {
-		return nil
+	candidate, err := cleanupLvol(ctx, id)
+	if err != nil || candidate == nil {
+		return err
 	}
 	// A disconnected initializer can still be draining its last I/O.
-	// Keep the reservation until SPDK releases the descriptor claim.
-	if identity.BaseBdev != "" && (candidate.Claimed == nil || *candidate.Claimed) {
+	if candidate.Claimed == nil || *candidate.Claimed {
 		return fmt.Errorf("cannot confirm SPDK lvol %q is unclaimed for deletion", volumeName)
 	}
-	if err := validateLvolOwnership(*candidate, stores, identity); err != nil {
-		return err
-	}
-
-	deleteErr := CallSPDKRPCContext(ctx, "bdev_lvol_delete", nil, candidate.Name)
-	bdevs, verifyErr := listSPDKBdevs(ctx)
-	if verifyErr != nil {
-		return fmt.Errorf("verify SPDK lvol absence after deletion: %w", verifyErr)
-	}
-	remaining, resolveErr := resolveLvolForDeletion(bdevs, volumeName, identity)
-	if resolveErr != nil {
-		return resolveErr
+	deleteErr := CallSPDKRPCContext(ctx, "bdev_lvol_delete", nil, id.VolumeUUID)
+	remaining, err := cleanupLvol(ctx, id)
+	if err != nil {
+		return fmt.Errorf("verify lvol %s after deletion: %w", id.VolumeUUID, errors.Join(err, deleteErr))
 	}
 	if remaining != nil {
-		if deleteErr != nil {
-			return fmt.Errorf("delete SPDK lvol %q: %w", candidate.Name, deleteErr)
-		}
-		return fmt.Errorf("SPDK lvol %q still exists after deletion", candidate.Name)
-	}
-	if identity.BaseBdev != "" {
-		if _, err := inspectLvol(stores, bdevs, identity.BaseBdev, volumeName); !errors.Is(err, ErrVolumeAbsent) {
-			return fmt.Errorf("could not verify SPDK lvol absence after deletion: %v", err)
-		}
+		return errors.Join(fmt.Errorf("SPDK lvol %s still exists after deletion", id.VolumeUUID), deleteErr)
 	}
 	return nil
 }

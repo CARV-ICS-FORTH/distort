@@ -31,35 +31,63 @@ Run concurrency instrumentation separately because it is slower:
 make test-race
 ```
 
-The default GitHub test workflow runs `make test`, `make test-race`, checks that
-`go mod tidy` produces no module-file drift, and compiles the tagged E2E suite.
-Hardware E2E remains a guarded local Vagrant gate because hosted CI runners do
-not expose the required nested VirtualBox NVMe/RDMA topology.
+The GitHub test workflow runs `make test-ci`. This adds a module tidy
+check and race detection to `make test-suite`. Hardware E2E runs only
+in the guarded three-node lab.
 
-The controller tests use `envtest`, which launches a real Kubernetes API server and etcd. CSI, agent, and plugin tests use in-memory Kubernetes clients, fake command executables, temporary sysfs layouts, and pure parsers. They never require root privileges or access to host storage devices.
+Controller envtest starts a local Kubernetes API server and etcd. CSI
+conditional-delete tests also use envtest when `KUBEBUILDER_ASSETS` is set.
+Other host tests use fake clients, scripted commands and temporary sysfs
+or configfs layouts. They do not exercise live storage, kubelets, CSI
+sidecars or Kubernetes garbage collection.
+
+## P0 storage safety coverage
+
+The 17 December 2026 development checkout has host coverage through P0-07.
+The following commands reproduce the focused selection without a cluster.
+Run `make test` first to install the pinned envtest assets.
+
+```bash
+KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)"
+export KUBEBUILDER_ASSETS
+go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|42)' ./internal/agent/... ./internal/controller ./internal/csi
+go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F26 || F27 || F29 || F32 || F33'
+```
+
+Check for a pass on `TestF30F31ConditionalDelete/envtest`. Without the
+assets it skips. The controller selection ran five specs on this checkout.
+F26 and F27 share one spec. A skipped case or empty selection leaves its
+gate open.
+
+| Package and procedure | Host coverage | Evidence still needed in the lab |
+|---|---|---|
+| [P0-01 · F29, F42](/local-testing/#p0-01-physical-safety-checks) | Competing claims, stale releases, device identity and host use | Visibility from the deployed agent and safe driver changes |
+| [P0-02 · F27](/local-testing/#p0-02-allocation-recovery-checks) | Original allocation checks and interrupted recovery | `DISTORT_F27=1` extends the persistence cases on both backends. Compare filesystem UUIDs and hashes. |
+| [P0-03 · F26](/local-testing/#p0-03-reuse-isolation-checks) | Allocation phases and first-use clearing | Use `DISTORT_F26=1` with the F26 label. Verify zeroes before formatting and preserved adjacent data. |
+| [P0-04 · F28](/local-testing/#p0-04-exact-export-identity-checks) | Exact namespace, bdev, listener and consumer mapping | Live SPDK responses, sysfs and remount evidence |
+| [P0-05 · F30, F31](/local-testing/#p0-05-conditional-deletion-checks) | Conditional deletes, reservation conflicts and replacement survival | Sidecar retries, garbage collection and preserved replacement access |
+| [P0-06 · F32](/local-testing/#p0-06-claim-drain-checks) | Claim-first drain, lost replies and finalizer order across namespaces | Active writer, actual revocation, namespace deletion and agent outage |
+| [P0-07 · F33](/local-testing/#p0-07-cold-spdk-cleanup-checks) | Cold restart, store verification, partial cleanup and retained capacity | Last-volume deletion, independent reload, sibling checksum, F5 and F17 |
+
+F34 and F37 are the next planned scenarios. They cover incompatible
+backend commitments and overlapping managers. Existing F6 coverage does
+not establish either guarantee across independent processes.
 
 ## Reproducing a known finding
 
-Run all host-side known-failure tests:
+Use the test's actual selector. The host cases above run in the normal
+suite. `make test-regression FINDING=...` enables tests that explicitly
+use the host known-failure guard. It does not filter ordinary Go tests by
+name. F25 remains a separate guarded two-node takeover test. Run it only
+after the lab checks below pass.
 
 ```bash
-make test-regression
+make test-e2e-regression FINDING=F25
 ```
 
-This command is expected to fail until the backlog is complete. During a fix, select only its finding ID:
-
-```bash
-make test-regression FINDING=F7
-```
-
-A correct workflow for a bug fix is:
-
-1. Run the selected regression and confirm it fails for the documented reason.
-2. Implement the fix.
-3. Run the selected regression until it passes.
-4. Remove that test's known-failure guard.
-5. Run `make test-suite` and `make test-race`.
-6. For hardware/data-path changes, run the focused Vagrant test and then the complete green E2E suite.
+Capture the failing assertion and its fixture before changing code.
+Promote a guarded test only after its acceptance evidence is available.
+For data-path changes, repeat the focused lab case and the full green suite.
 
 ## Vagrant E2E suites
 
@@ -102,12 +130,15 @@ The E2E suite refuses to run unless the active kubeconfig server is `https://192
 
 ## Review finding coverage
 
+F1–F25 describe the earlier regression suite. A resolved finding applies
+to that specific scenario. See [P0 coverage](#p0-storage-safety-coverage)
+for the expanded failure cases and pending reruns on the candidate build.
+
 | Finding | Automated coverage | Layer |
 |---|---|---|
 | F1 (resolved) | Available devices and mismatched claim UIDs cannot reach plugins; valid live ownership provisions; ownerless client placement is rejected | Agent unit + envtest + E2E admission/full stack |
 | F2 (resolved) | Shell metacharacters in `spdk-core-mask` cannot execute; validation and the direct command vector are captured | Plugin, CSI, admission + Vagrant SPDK E2E |
 | F3 (resolved) | Multiple kernel volumes receive distinct reusable partition numbers; deletion preserves surviving mappings | Plugin unit + Vagrant kernel E2E |
-| [F26](/local-testing/#p0-03-reuse-isolation-checks) | New allocations read back as zero before exposure. Reused extents, adjacent data and remounts are checked in the opt-in lab. | Agent and plugin tests, envtest, SPDK callback tests and guarded E2E |
 | F4 (resolved) | Same names in different namespaces receive distinct CSI IDs/NQNs/lvols; exact deletion is verified in both orders | CSI/agent unit + Vagrant SPDK E2E |
 | F5 (resolved) | Exact SPDK base-bdev/lvstore/lvol identities are persisted and verified absent across partial cleanup and retry | Plugin/agent unit + Vagrant SPDK E2E |
 | F6 (resolved) | Concurrent reservations, stale status/cache reads, update conflicts, and terminating-volume capacity retention | Envtest concurrency and conflict injection |
@@ -131,7 +162,7 @@ The E2E suite refuses to run unless the active kubeconfig server is `https://192
 | F24 (resolved) | Documentation version matches the `go.mod` directive | Repository contract |
 | F25 (fix implemented; hardware rerun pending) | A single-writer volume cannot be concurrently attached read-write on two nodes; publish/unpublish and stale-owner recovery are idempotent | CSI controller + two-node E2E |
 
-## Last verified lab run
+## Historical lab results
 
 On 2026-08-19, a clean reset followed by the complete hardware suite produced 11 passing green specs, zero failures, and three explicitly quarantined skips. SPDK and kernel targets both passed cross-node provisioning, mounting, graceful same-node Pod recreation, persistence, and cleanup. The suite also covered concurrency-safe capacity scheduling, same-device kernel partition-number reuse, exact SPDK lvol teardown after the subsystem had already been removed, API capacity rejection, and upward-rounded allocation reporting.
 
@@ -156,4 +187,4 @@ The green suite also verifies:
 - A green-suite failure is a regression or an environment/setup failure and must be investigated immediately.
 - A selected known-failure test should initially fail at its acceptance assertion. A compile error, timeout in the fixture, inability to start envtest, or wrong-cluster guard failure is a test infrastructure problem instead.
 - Vagrant failures involving `/dev/vboxdrv`, virtualization permissions, image pulls, or host-only networking are environment failures. Product failures begin after the smoke test confirms all three nodes, workloads, NVMe devices, and RDMA nodes.
-- Do not force-remove finalizers before capturing logs and object state; cleanup/finalizer behavior is part of several regressions.
+- Preserve logs, object state and finalizers when cleanup stalls. Resolve the cause and let reconciliation retry.

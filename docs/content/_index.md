@@ -6,17 +6,17 @@ type: "home"
 
 ## Welcome to DISTORT
 
-**DISTORT (DISaggregated STorage Over Rdma Transport)** is a high-performance, Kubernetes-native storage engine that bridges the gap between physical disaggregated storage fabrics and dynamic container environments.
+DISTORT provisions NVMe storage for Kubernetes workloads over RDMA.
+An administrator claims a physical controller, then a workload requests
+a volume through a PersistentVolumeClaim. The storage node exports an
+SPDK logical volume or a Linux GPT partition. CSI connects and mounts
+the volume on the consumer node.
 
-As cloud-native architectures become the standard for deploying scalable applications, the demand for high-performance, low-latency storage has surged. Disaggregated storage, particularly NVMe-over-Fabrics (NVMe-oF) using Remote Direct Memory Access (RDMA), offers a promising solution by decoupling storage capacity from compute nodes, maintaining near-local access speeds. 
+DISTORT is under development. Review the [open safety checks](/review-findings/#storage-safety-work-in-development)
+before evaluating it. The [host tests](/testing/#p0-storage-safety-coverage)
+run without a cluster. Hardware validation requires the isolated lab.
 
-However, integrating physical RDMA targets with the dynamic, containerized environments of Kubernetes presents significant orchestration challenges. 
-
-DISTORT is a Kubernetes-native storage engine designed to bridge this gap. It leverages a Custom Resource Definition (CRD)-driven state machine to manage the lifecycle of physical NVMe devices, partition them asynchronously, and expose them as NVMe-oF RDMA targets directly to Kubernetes Pods via a Container Storage Interface (CSI) driver. By offloading the control plane to Kubernetes while maintaining a lightweight data path, DISTORT achieves high-performance, dynamic storage provisioning suitable for data-intensive cloud applications.
-
----
-
-### Core Pillars
+### Control plane and data path
 
 ```mermaid
 graph TD
@@ -24,31 +24,22 @@ graph TD
     classDef engine fill:#1f2937,stroke:#3b82f6,stroke-width:2px,color:#fff;
     classDef hardware fill:#059669,stroke:#fff,stroke-width:2px,color:#fff;
 
-    subgraph Orchestration [Kubernetes Control Plane]
-        PVC["Persistent Volume Claim"]
-        CRD["Declarative CRDs<br/>(NVMePartition, NVMeDevice)"]
-        MGMT["Management Controller"]
-        PVC -.-> CRD
-        MGMT --> CRD
-    end
-    
-    subgraph DataPath [DISTORT High Performance Data Path]
-        SPDK["SPDK User-space Polling<br/>(VFIO-PCI / Lvol)"]
-        RDMA["SoftRoCE / Physical RDMA"]
-        CSI["DISTORT CSI Driver<br/>(Staging & Mounting)"]
+    subgraph Orchestration [Kubernetes control plane]
+        PVC["PVC and attachment requests"] --> CSI["CSI controller"]
+        CSI --> CRD["Partitions and attachments"]
+        MGMT["Manager"] --> CRD
+        CRD --> AGENT["Provider agent"]
     end
 
-    subgraph Media [Physical Hardware Layer]
-        NVMe["Physical NVMe Disks"]
+    subgraph DataPath [Storage data path]
+        Consumer["Consumer NVMe initiator"] <-->|NVMe over RDMA| Target["SPDK or Linux kernel target"]
+        Target <--> NVMe["Physical NVMe device"]
     end
 
-    CRD --> CSI
-    CSI --> SPDK
-    SPDK --> RDMA
-    RDMA --> NVMe
-
-    class PVC,CRD,MGMT k8s;
-    class SPDK,RDMA,CSI engine;
+    AGENT -.->|Configures access| Target
+    Node["CSI node plugin"] -.->|Connects and mounts| Consumer
+    class PVC,CRD,MGMT,CSI,AGENT,Node k8s;
+    class Target,Consumer engine;
     class NVMe hardware;
 ```
 

@@ -317,20 +317,20 @@ func TestF42SPDKNamespaceUsers(t *testing.T) {
 	lookup := func(context.Context, string) (string, error) { return store, nil }
 	primary := spdkNamespaceBdev("diskn1", 1, testNamespaceBlocks)
 	secondary := spdkNamespaceBdev("diskn2", 2, testNamespaceBlocks)
-	if err := inspectSPDKUsers([]SpdkBdev{primary}, testPCI, lookup); err == nil {
+	if err := inspectSPDKUsers(t.Context(), []SpdkBdev{primary}, testPCI, lookup); err == nil {
 		t.Fatal("missing claim state accepted")
 	}
 	claimed := true
 	primary.Claimed = &claimed
-	if err := inspectSPDKUsers([]SpdkBdev{primary}, testPCI, lookup); err != nil {
+	if err := inspectSPDKUsers(t.Context(), []SpdkBdev{primary}, testPCI, lookup); err != nil {
 		t.Fatal(err)
 	}
 	secondary.Claimed = &claimed
-	if err := inspectSPDKUsers([]SpdkBdev{primary, secondary}, testPCI, lookup); err == nil {
+	if err := inspectSPDKUsers(t.Context(), []SpdkBdev{primary, secondary}, testPCI, lookup); err == nil {
 		t.Fatal("busy secondary accepted")
 	}
 	store = "foreign"
-	if err := inspectSPDKUsers([]SpdkBdev{primary}, testPCI, lookup); err == nil {
+	if err := inspectSPDKUsers(t.Context(), []SpdkBdev{primary}, testPCI, lookup); err == nil {
 		t.Fatal("foreign store accepted")
 	}
 }

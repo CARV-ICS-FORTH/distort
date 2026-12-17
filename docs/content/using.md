@@ -139,9 +139,9 @@ claim, partition and finalizers. Capture their UIDs, the PCI driver, namespace
 mapping, SPDK RPC inventory and agent logs before investigating the failed
 transition. Verify the existing data and ownership before any manual recovery.
 A blind driver reset or retry can affect every namespace. Quarantine also
-holds the cleanup finalizer. If both agent and SPDK restart with no live RPC
-inventory, verify the original binding independently. A stored PCI address
-alone cannot authorize reattachment.
+holds the cleanup finalizer. A stored PCI address alone cannot authorize
+reattachment. See [SPDK cleanup after a restart](#spdk-cleanup-after-a-restart)
+for the additional evidence required during deletion.
 
 ### RDMA readiness
 
@@ -213,15 +213,26 @@ kubectl get nvmedeviceclaims
 
 ## Upgrading allocation recovery
 
-Install the updated `NVMePartition` CRD before starting the new agent.
-The CRD is included in both `config/crd/bases` and the chart's `crds`
-directory. Verify that the installed status schema includes
-`allocationPhase`, `kernelDiskUUID`, `kernelPartitionUUID`, `kernelStartBytes`,
-`kernelEndBytes`, `initializationRequired` and `initializationDurationMillis`.
-Finish outstanding provisioning jobs before upgrading. Keep old agents
-stopped during migration. An old agent
-does not enforce the allocation phases. A rollback to old agent binaries
-can reintroduce replacement allocation during recovery.
+The following steps apply to development builds through P0-07. The
+published 0.5.0 image predates the changes. Use a matching build, chart
+and CRDs when evaluating them in the disposable lab.
+
+1. Pause new provisioning, attachment changes and deletion. Finish
+   outstanding operations and collect the inventory below.
+2. Install the updated `NVMePartition` and `NVMeDevice` CRDs from
+   `config/crd/bases` or the matching chart's `crds` directory. Verify
+   the installed status schemas. The partition needs `allocationPhase`,
+   GPT identifiers and byte boundaries, SPDK base, store and lvol identities,
+   `initializationRequired` and `initializationDurationMillis`. The device
+   needs [`spdkBindingFingerprint`](#spdk-cleanup-after-a-restart).
+3. Apply the chart RBAC, including the CSI controller's permission to read
+   [device claims](#draining-a-device-claim). Upgrade the manager and
+   provider agents before the CSI controller. Use the matching target
+   binary with the [initialization RPC](#isolation-on-reuse).
+4. Confirm live device identities, existing allocations and attachment
+   owners before resuming operations. Keep old agents stopped. A downgrade
+   can lose protection against replacement allocation and stale deletes.
+   Preserve the new status fields and pause changes if recovery is uncertain.
 
 Before upgrading, inventory existing volumes and save their Kubernetes UIDs,
 owner references, backend identifiers, actual sizes and independent data
@@ -260,7 +271,7 @@ Upgrade the provider agents before the CSI controller and resume only
 when both components have been updated. Older controllers can still issue
 unconditional deletes. Older agents cannot finalize new pending requests.
 Before a downgrade, drain pending attachments and quiesce these operations
-again. No CRD changes are required.
+again. Conditional deletion alone uses existing fields. The combined upgrade requires both CRDs listed above.
 
 New attachments carry the partition request fingerprint. The agent records
 the attachment UID on the partition, installs the attachment fencing
@@ -288,7 +299,8 @@ owning claim on publish, including forced takeover.
 Deleting an `NVMeDeviceClaim` stops new allocations, grants and export
 recovery. The provider leaves a working attachment in place until detach.
 Plan to finish writes and unmount while the original target is still
-available. A failed target will not be recreated during drain.
+available. Cleanup can start the SPDK daemon to verify storage, but it
+does not restore an unavailable export during drain.
 
 1. Stop consumers and let Kubernetes unmount and detach each volume.
    The provider verifies the attachment, allocation and target before
@@ -307,6 +319,30 @@ not confirm access removal or storage cleanup. Restore the agent and
 original target inventory, check the recorded identities against the
 provider, and let reconciliation retry. Investigate any identity mismatch
 before intervening. Never strip finalizers to free a device.
+
+### SPDK cleanup after a restart
+
+Install the updated `NVMeDevice` CRD before upgrading the agents. Check
+that the installed status schema includes `spdkBindingFingerprint`. Once
+the new agent verifies a live SPDK controller, check that the device status
+contains this value before scheduling maintenance. The agent records it
+during provisioning and healthy export checks. Never set it by hand.
+
+During detach or deletion, the agent can start a stopped target and reopen
+the same userspace controller. After an agent restart, this requires a
+matching fingerprint for the current host boot, driver link, device and
+claim if live inventory is unavailable. The agent then checks the physical
+namespace and original store again. Cleanup cannot switch drivers, create
+a store or volume, rebuild an export or grant access.
+
+If cleanup stalls, inspect the partition's `CleanupBlocked` condition and
+preserve the device and claim. Check the original serial, PCI address,
+driver, namespace 1, store UUID, lvol UUID, alias and NQN. A reboot,
+changed driver link or missing fingerprint can require independent
+verification and restoration of the original SPDK inventory. A partial
+creation record or a legacy alias alone requires operator review.
+Never initialize a replacement store or remove a finalizer to bypass
+these checks.
 
 ## Dynamic Storage Provisioning
 
@@ -335,10 +371,12 @@ DISTORT supports multiple backends and volume carving configurations. These are 
 Use only one filesystem parameter in a StorageClass. DISTORT accepts both spellings for compatibility; if both are set, their values must agree. Filesystem values are case-insensitive.
 
 > [!WARNING]
-> **Data Destruction on Backend Swap:**
-> Physical NVMe devices are locked to the target backend driver (SPDK's user-space vfio-pci vs Kernel's nvme driver) of their first provisioned volume.
-> If you allocate volumes from different StorageClasses with conflicting backends on the same node, they must target separate disks. Reconfiguring a disk to shift between SPDK and kernel backends requires wiping all partition tables and is highly destructive.
-> Because of this, DISTORT does not register a default StorageClass upon installation.
+> **Dedicate each physical controller to one backend.** Switching between
+> SPDK and kernel storage can destroy existing data. The scheduler checks
+> the recorded backend, but concurrent requests can arrive before the agent
+> records it. Avoid competing backend requests on an empty device. The
+> [P0-08 checks](/review-findings/#storage-safety-work-in-development)
+> cover that race and capacity reservations across managers.
 
 #### Example StorageClass Configurations
 
@@ -387,15 +425,23 @@ The filesystem choice applies when DISTORT first stages a blank volume. If a vol
 
 Custom formatting options and StorageClass `mountOptions` are not currently supported. XFS also requires XFS support in the consumer node's host kernel, cannot be shrunk, and must not be mounted read-write from multiple nodes because it is not a clustered filesystem.
 
-DISTORT implements controller-side single-writer fencing through `ControllerPublishVolume` and `ControllerUnpublishVolume`. A durable `NVMeVolumeAttachment` authorizes one node and host NQN at a time, while the target backend defaults to closed host access. A competing node is rejected until the current owner unpublishes.
-
-Forced takeover is deliberately an administrator operation. First fence or confirm the old node is unreachable, then annotate the current attachment with `storage.distort.io/force-detach-node=<current-node>`. DISTORT revokes and disconnects the old host before granting the replacement. Never apply this annotation while the old node can still access the volume. Final two-node hardware re-verification of this path remains tracked under F25 in the [review findings](/review-findings/).
-
 Apply the chosen StorageClass:
 
 ```bash
 kubectl apply -f storageclass.yaml
 ```
+
+#### Single-writer access and forced takeover
+
+DISTORT implements controller-side single-writer fencing through `ControllerPublishVolume` and `ControllerUnpublishVolume`. A durable `NVMeVolumeAttachment` authorizes one node and host NQN at a time, while the target backend defaults to closed host access. A competing node is rejected until the current owner unpublishes.
+
+**Forced takeover is experimental.** An administrator must first fence the
+previous consumer and verify that it cannot issue storage I/O. Loss of API
+connectivity or a missing heartbeat is insufficient. Only then annotate the
+current attachment with `storage.distort.io/force-detach-node=<current-node>`.
+If ownership changes, recheck the owner and fencing evidence. A terminating
+claim blocks takeover. The [F25 and F36 checks](/review-findings/#open-hardware-validation)
+still require live evidence of the handoff.
 
 ### SPDK memory and RDMA queue tuning
 
@@ -424,7 +470,8 @@ process instead of silently applying first-request-wins behavior.
 
 ### 2. Request a Volume via PVC
 
-Developers can now create a `PersistentVolumeClaim` (PVC) referencing the DISTORT StorageClass:
+This `PersistentVolumeClaim` (PVC) uses the SPDK StorageClass from option A.
+If you applied a different example, set `storageClassName` to its name.
 
 ```yaml
 apiVersion: v1
@@ -434,7 +481,7 @@ metadata:
 spec:
   accessModes:
     - ReadWriteOnce
-  storageClassName: distort-rdma
+  storageClassName: distort-spdk-partition
   resources:
     requests:
       storage: 500Mi
@@ -447,8 +494,17 @@ kubectl apply -f pvc.yaml
 ```
 
 ### 3. Under the Hood Lifecycle
-1. The **CSI-Provisioner** intercepts the PVC request.
-2. Rather than creating a block loop file on a local filesystem, it creates a new **`NVMePartition`** CRD requesting `500Mi` of capacity.
-3. The centralized **`distort-manager`** reconciles the partition, finding an active `NVMeDeviceClaim` on a healthy node with sufficient free space.
-4. The local **`distort-agent`** DaemonSet on that node watches the partition, dynamically carves out an SPDK user-space Logical Volume (Lvol) in memory, and exposes it over the network as an NVMe-oF target.
-5. The **CSI-Node-Server** on the compute node executing the application Pod connects to the remote target over the SoftRoCE/RDMA network, formats a blank block device with the StorageClass filesystem (`ext4` by default or `xfs`), and bind-mounts it directly into the container!
+
+1. The CSI provisioner requests a volume. The CSI controller creates an
+   `NVMePartition` for the requested size and backend.
+2. The manager selects a healthy provider with an active device claim
+   and sufficient capacity. The agent checks the assigned controller.
+3. The agent creates a persistent SPDK logical volume or a kernel GPT
+   partition. It verifies the allocation and clears and reads back new
+   storage before exporting it over NVMe-oF.
+4. CSI requests an attachment for the consumer. The agent reserves the
+   attachment UID on the partition, protects the attachment with a
+   finalizer and authorizes the host. CSI waits for `AccessReady=True`.
+5. The node plugin connects over RDMA and verifies the NQN, namespace 1
+   and Linux block device. It formats a blank device, preserves a matching
+   filesystem and bind-mounts the staged filesystem for the Pod.

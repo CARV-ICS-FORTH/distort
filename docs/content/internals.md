@@ -120,6 +120,7 @@ The generated YAML under `config/crd/bases` and generated Go code such as `zz_ge
 ```bash
 make manifests
 make generate
+make sync-chart-crds
 ```
 
 ### 2.3 Desired state, observed state, and eventual consistency
@@ -233,7 +234,10 @@ DISTORT's agent has helper methods that re-fetch an `NVMePartition` or `NVMeDevi
 
 An owner reference connects the lifecycle of one Kubernetes object to another. Kubernetes garbage collection can delete dependent objects when their owner is deleted.
 
-DISTORT currently coordinates several resources by names and fields rather than using owner references extensively. When extending lifecycle handling, owner references are worth considering where one object is unambiguously owned by another.
+CSI sets the partition as the controller owner of each new
+`NVMeVolumeAttachment`. This lets Kubernetes collect an orphaned pending
+request. Once the agent installs the fencing finalizer, deletion must
+wait for verified revocation.
 
 ### 2.8 Finalizers and deletion
 
@@ -246,12 +250,10 @@ The API server:
 3. waits until controllers remove all finalizers;
 4. completes deletion afterward.
 
-DISTORT uses a finalizer on `NVMePartition`. The agent sees the deletion timestamp and:
-
-1. removes the NVMe-oF export;
-2. deletes the logical volume or physical partition;
-3. performs any required backend bookkeeping;
-4. removes the finalizer.
+The agent waits for explicit detach of a protected attachment before
+removing the export. It verifies deletion of the recorded logical volume
+or GPT partition before removing the partition finalizer. Claim ownership
+remains until all dependent partitions have disappeared across namespaces.
 
 If cleanup fails, the finalizer remains and reconciliation retries. This prevents Kubernetes from forgetting the object while external storage resources still exist.
 
@@ -375,7 +377,10 @@ volume handle before confirming it. When supplied, volume context and creation
 parameters must match the persisted partition configuration. A missing or
 recreated volume returns `NotFound`.
 
-`DeleteVolume` finds the `NVMePartition` by volume ID and requests its deletion.
+`DeleteVolume` resolves the partition and checks for attachments. CSI
+uses the observed UID and resource version as delete preconditions.
+A concurrent attachment reservation changes the partition version and
+forces a retry. A stale delete cannot remove a replacement partition.
 The agent finalizer performs actual target and volume cleanup. CSI then waits,
 within the RPC deadline, for that exact namespace/name/UID object to disappear.
 A replacement object with the same name is not mistaken for the deleted
@@ -463,14 +468,19 @@ Kubernetes therefore calls `ControllerPublishVolume` before node staging and
 `ControllerUnpublishVolume` during detach. The external-attacher sidecar drives
 those calls through Kubernetes `VolumeAttachment` objects.
 
-DISTORT persists the provider-side decision in one `NVMeVolumeAttachment` per
-immutable partition UID. It contains the authorized node, deterministic host
-NQN, and unique attachment lifetime. The agent reconciles the target ACL to that
-host and reports `AccessReady=True` before controller publish succeeds. A
-competing node receives `FailedPrecondition`. Forced takeover is accepted only
-after an administrator annotates the current attachment to confirm the old node
-has been fenced; the old ACL is revoked before a replacement attachment becomes
-ready.
+CSI creates one pending `NVMeVolumeAttachment` per immutable partition
+UID. It carries the request fingerprint, node, deterministic host NQN and
+attachment ID. The agent records the attachment UID on the partition,
+installs the fencing finalizer and rechecks both objects and device
+ownership before granting access. Publish waits for `AccessReady=True`
+on the same lifetime. A reservation annotation can outlive a detach.
+
+A competing publish normally returns `FailedPrecondition`. A forced
+takeover requires [administrator fencing](/using/#single-writer-access-and-forced-takeover)
+and an annotation on the current attachment. Both unpublish and forced
+revocation use UID and resource-version preconditions. If the attachment
+is replaced, the old waiter finishes without deleting the new owner.
+Live takeover verification remains open under F25 and F36.
 
 ## 4. DISTORT custom resources
 
@@ -489,10 +499,11 @@ Important spec fields:
 
 Important status fields:
 
-- `Available` or `Claimed`;
+- `Available`, `Claimed` or `Unavailable`;
 - the exact owning claim namespace, name, and immutable UID;
 - remaining free capacity;
-- active backend, such as `spdk` or `kernel`.
+- active backend, such as `spdk` or `kernel`;
+- `spdkBindingFingerprint` for same-boot cleanup after a verified userspace binding.
 
 DISTORT currently manages namespace ID 1 under both kernel and SPDK backends.
 All namespaces share the PCI driver. Reserve the entire controller even though
@@ -516,9 +527,10 @@ The manager's claim reconciler:
 2. marks the device `Claimed`;
 3. writes the matched device and node into claim status.
 
-Its finalizer marks the device `Available` again when the claim is deleted.
-Cleanup compares the immutable claim UID before releasing the device, so deleting
-an old claim cannot release hardware already adopted by a replacement claim.
+During deletion, the claim reports `Bound=False` with reason
+`WaitingForPartitions` while dependent partitions remain. The device keeps
+the original claim UID. Finalization releases only that UID and marks
+the device `Available` or `Unavailable` according to hardware presence.
 
 This resource is separate from a PVC. A device claim authorizes DISTORT to allocate from a physical drive; a PVC requests a logical volume for a workload.
 
@@ -612,19 +624,22 @@ It:
 1. lists all devices;
 2. considers only devices owned by an exact active live claim;
 3. requires fresh RDMA and NVMe inventory health for the node;
-4. excludes devices locked to another backend;
+4. excludes devices with a different recorded `status.activeBackend`;
 5. calculates free capacity from persisted assignments;
 6. selects the device with the greatest free capacity;
 7. revalidates the device, claim, node health, and capacity while reserving;
 8. writes the node name, parent serial number, and claim reference into the partition spec.
 
-If no device fits, it requeues after five seconds.
+If no device fits, it requeues after five seconds. A per-device mutex
+serializes the final check and assignment within one manager process.
+Independent managers can read the same free capacity before either writes
+its assignment. [P0-08](/review-findings/#storage-safety-work-in-development)
+tracks that race (F37) and conflicting backend assignments (F34).
 
 This is a “most free bytes” scheduler. It does not currently account for:
 
 - consumer Pod topology;
 - NUMA preferences;
-- reservations made concurrently by multiple scheduling reconciliations;
 - access modes;
 - anti-affinity or failure domains.
 
@@ -735,15 +750,15 @@ The `PartitionManager` is a node-local reconciler for `NVMePartition`.
 
 Every agent watches all partitions but immediately ignores those whose `spec.nodeName` does not match its own node. For a matching partition, it:
 
-1. Serializes work by exact controller serial and resolves the plugins.
-2. Reads the partition, claim and device directly from the API, verifies placement and ownership, and persists the cleanup finalizer.
+1. Serializes work by exact controller serial and resolves the plugins. It processes an explicit detach before checking provisioning authorization. A deleting partition follows the [cleanup path](#9-deletion-sequence).
+2. For a live partition, reads the partition, claim and device directly from the API, verifies placement and ownership, and persists the cleanup finalizer.
 3. For provisioning, locks the PCI slot and checks for conflicting assignments. The device guard in `internal/agent/device_guard.go` verifies PCI policy, driver, serial, namespace 1 capacity and controller use.
 4. Repeats preflight just before driver setup. Kernel setup requires an existing kernel binding. After a target crash, SPDK can reattach an existing userspace allocation if the same agent previously verified the device and the sysfs driver link and owner are unchanged. Reattachment requires live RPC verification before storage setup.
 5. Checks the resulting binding against live sysfs or SPDK RPC inventory. An uncertain driver transition or failed postflight stops storage writes and quarantines the operation.
 6. Records the backend with a resource-version check. Rechecks the device before storage setup, volume creation and export. Persists the allocation identity before exporting it.
 7. Records the export endpoint and updates partition status to `Exported`.
 
-Deletion runs the inverse operations before removing the finalizer.
+The agent also watches attachment and claim changes. A blocked cleanup reports `CleanupBlocked=True` with a reason and a recovery action.
 
 ### 6.4 Allocation and recovery
 
@@ -857,7 +872,11 @@ The SPDK backend:
 8. creates or discovers an lvol;
 9. creates an NVMe-oF transport, subsystem, namespace, and listener.
 
-Only one backend should own a physical controller at a time. `NVMeDevice.status.activeBackend` is used as a control-plane lock against mixing kernel and SPDK allocations on the same device.
+Only one backend should own a physical controller at a time. The agent
+records `NVMeDevice.status.activeBackend` after setup. Until then, the
+scheduler can see an empty field even when a partition has already been
+assigned. The SPDK binding fingerprint verifies controller identity during
+cleanup. It does not reserve the backend for pending requests.
 
 ### 7.2 SPDK JSON-RPC
 
@@ -945,12 +964,14 @@ The following is the current end-to-end sequence for dynamic provisioning.
 11. CSI CreateVolume returns volume metadata
 12. external-provisioner creates/binds PersistentVolume
 13. scheduler places a Pod using the PVC
-14. kubelet calls NodeStageVolume
-15. node CSI service runs nvme connect
-16. node CSI service formats and mounts the device at staging path
-17. kubelet calls NodePublishVolume
-18. node CSI service bind-mounts staging path into Pod target path
-19. application performs I/O
+14. external-attacher calls ControllerPublishVolume and CSI requests an attachment
+15. provider verifies ownership, grants host access and reports AccessReady
+16. kubelet calls NodeStageVolume
+17. node CSI service connects and verifies the exact namespace and block device
+18. node CSI service formats only a blank device and mounts the filesystem at the staging path
+19. kubelet calls NodePublishVolume
+20. node CSI service bind-mounts the staging path into the Pod target path
+21. application performs I/O
 ```
 
 The API-server portion and the CSI call can overlap in time: `CreateVolume` remains open while polling the `NVMePartition`. The manager and agent progress asynchronously.
@@ -965,17 +986,33 @@ The intended reverse sequence is:
 3. DISTORT unmounts Pod target path
 4. kubelet calls NodeUnstageVolume
 5. DISTORT unmounts staging path and runs nvme disconnect
-6. external-provisioner calls DeleteVolume according to PV reclaim policy
-7. CSI requests NVMePartition deletion
-8. API server sets deletionTimestamp because finalizer exists
-9. storage-node agent removes target export
-10. agent deletes lvol or partition
-11. agent removes finalizer
-12. API server deletes NVMePartition
+6. external-attacher calls ControllerUnpublishVolume for the old owner
+7. provider verifies host revocation and releases the attachment finalizer
+8. external-provisioner calls DeleteVolume according to PV reclaim policy
+9. CSI requests conditional NVMePartition deletion
+10. API server sets deletionTimestamp while the partition finalizer holds capacity
+11. provider verifies removal of the export and the exact lvol or GPT partition
+12. agent releases the partition finalizer and the API server removes the object
 13. device capacity reconciler recalculates free capacity
+14. a terminating claim can release its device after its last partition disappears
 ```
 
 The exact PVC/PV deletion behavior also depends on the PersistentVolume reclaim policy managed by Kubernetes.
+
+For SPDK, detach and partition deletion can each recover the controller
+independently of provisioning. The agent checks the device's claim UID
+and backend even if the claim is terminating. A same-boot fingerprint
+of a previously verified userspace binding can authorize reopening after
+the agent and daemon both exit. Live discovery must then confirm the
+serial, PCI address, capacity and namespace before any destructive RPC.
+
+The agent waits for metadata examination and checks the original base
+bdev and store UUID. It requires a closed ACL and the exact namespace
+mapping before removing an existing subsystem. It deletes only an
+unclaimed lvol with matching UUID, alias, parent and capacity. Each
+retry inspects the current inventory. The agent rechecks the export,
+store, bdevs and physical controller before releasing the partition
+finalizer. An empty inventory or a missing store keeps capacity reserved.
 
 ## 10. State and restart behavior
 
@@ -1056,7 +1093,10 @@ The current code has several areas that should be understood as engineering work
 - CSI `CreateVolume` uses context-bounded polling rather than a watch.
 - CSI `DeleteVolume` waits for finalizer-driven cleanup within the caller's RPC
   deadline; a timeout is returned as retryable incomplete cleanup.
-- `GetDeviceByNQN` assumes namespace 1 and constructs `<controller>n1`.
+- `GetDeviceByNQN` resolves the live controller and checks sysfs for a
+  unique namespace with the requested NQN and NSID 1. It compares the
+  block device's major and minor numbers before filesystem probing.
+  P0-09 separately covers staging mount integrity at publish time.
 - Formatting supports ext4 and XFS, preserves an existing matching filesystem, and rejects a mismatch. Custom format flags and StorageClass mount options remain unsupported.
 - Only `SINGLE_NODE_WRITER` mounted volumes are admitted; additional access
   modes and raw block volumes are not implemented.
@@ -1198,6 +1238,7 @@ After changing API types or Kubebuilder markers:
 ```bash
 make manifests
 make generate
+make sync-chart-crds
 make lint-fix
 make test
 ```

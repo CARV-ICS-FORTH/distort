@@ -12,6 +12,10 @@ edit code -> build image -> load image into the VMs -> Helm upgrade -> test
 
 There is no need to uninstall the Helm release or rebuild the VMs for each change.
 
+For a host-only checkout, start with the [P0 test selection](/testing/#p0-storage-safety-coverage).
+It uses local processes and fixtures. Skip all VM, deployment, reset and
+hardware steps until the disposable lab is available.
+
 ## What the lab provides
 
 | VM | Private IP | Kubernetes role | Emulated storage/network |
@@ -179,7 +183,7 @@ If a test leaves device state behind, reset the isolated storage lab without des
 make test-env-reset
 ```
 
-The reset deletes all DISTORT claims and partitions in the isolated cluster, stops target processes, disconnects initiators, restores the virtual NVMe devices, and restarts device discovery. It is deliberately guarded and should never be copied into a real cluster workflow. If deletion blocks on a finalizer, inspect the agent/controller logs before forcing removal; that stuck cleanup is usually the behavior under test.
+The reset deletes all DISTORT claims and partitions in the isolated cluster, stops target processes, disconnects initiators, restores the virtual NVMe devices, and restarts device discovery. It is deliberately guarded and should never be copied into a real cluster workflow. If deletion blocks, preserve finalizers and collect agent and controller logs before the next reset. See the [claim drain procedure](/using/#draining-a-device-claim).
 
 ## Automated full-stack tests
 
@@ -472,6 +476,54 @@ and the device stays claimed until the last partition is gone. Restore the
 agent and verify eventual cleanup without removing finalizers. Follow the
 [drain procedure](/using/#draining-a-device-claim) if progress stops.
 
+## P0-07 cold SPDK cleanup checks
+
+Run `make test` first to install envtest. The focused F33 checks use fake
+hardware, scripted SPDK commands and the local Kubernetes API server.
+
+```bash
+go test -count=1 -race -v ./internal/agent ./internal/agent/plugins -run '^TestF33'
+KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)" \
+  go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.label-filter=F33 -ginkgo.v
+```
+
+Check that an unloaded or changed store blocks cleanup. Compare the RPC
+trace with the original UUIDs. The simulated deletion with a sibling
+must issue a single attach, unexport and lvol delete despite lost replies.
+The restart test also interrupts finalizer release after verification.
+The envtest case checks that a 65 MiB request reserves 68 MiB throughout
+termination and that capacity updates preserve the binding fingerprint.
+
+### Disposable lab checks for F33
+
+Use the isolated three-node lab with disposable data only. Install the
+[updated device CRD](/using/#spdk-cleanup-after-a-restart) first.
+
+1. Provision a single SPDK volume on a provider with no other volumes.
+   Record the device and claim UIDs, driver, binding fingerprint, serial,
+   PCI address, base bdev, store UUID, lvol UUID, alias, NQN and free bytes.
+   Capture `bdev_lvol_get_lvstores`, `bdev_get_bdevs` and `nvmf_get_subsystems`.
+2. Drain the consumer, stop the test target and request deletion before
+   export health recovery can restart it. Use timestamped logs to confirm
+   that cleanup started the target. Repeat after restarting the provider
+   agent on the same host boot. Verify no driver setup, allocation, export
+   creation or new grant during cleanup.
+3. Repeat with a sibling volume. Save a stable file checksum before the
+   interruption. After recovery, independently reload the original store
+   under exclusive lab control. Confirm the same parent and sibling UUIDs,
+   the original checksum and absence of the deleted lvol and export.
+   Verify there are no leaked attachments and capacity was released once.
+4. Withhold inventory temporarily. Verify that finalizers and reserved
+   bytes remain until it recovers. Preserve evidence and investigate
+   changed identities. Never reset a driver to guess the controller.
+
+Repeat the existing F5 and F17 checks on clean lab fixtures.
+
+```bash
+make test-e2e E2E_ARGS='-ginkgo.label-filter=F5'
+make test-e2e E2E_ARGS='-ginkgo.label-filter=F17'
+```
+
 ## Manual end-to-end test
 
 This exercise claims a discovered device, dynamically provisions a volume, writes data, recreates the consumer Pod, and verifies persistence. It uses the kernel target backend; replace `kernel` with `spdk` only after resetting the lab because a physical controller cannot safely switch backends while allocations exist.
@@ -685,6 +737,11 @@ Use three levels while implementing items from the [review findings](/review-fin
 
 Keep destructive media, VFIO, SPDK, and NVMe-oF assertions in the isolated Vagrant suite. Envtest provides a real API server and etcd but does not provide kubelets, CSI mounting, host devices, RDMA, or SPDK.
 
-## Last verified state
+## Validation history
+
+On 17 December 2026, the Linux host checks through P0-07 passed, including
+the focused controller and CSI envtest cases. The new hardware scenarios
+remain open. The older lab runs below and in the [test history](/testing/#historical-lab-results)
+predate the remediation work.
 
 On 2026-08-17, the measured profile was 3072 MiB RAM for the master, 1280 MiB for each worker, two CPUs per VM, and 128 × 2 MiB hugepages per node. Helm revision 6 was healthy on three Ready nodes. A clean reset and full run passed eight green specs, failed none, and skipped four quarantined findings. The lab used iobuf pools `4096`/`256`, RDMA SRQ depth `128`, and host-managed hugepages; these are constrained functional-lab settings, not production sizing recommendations.

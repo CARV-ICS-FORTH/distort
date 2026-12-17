@@ -58,6 +58,11 @@ detailed documentation:
 - [Local Vagrant testbed](docs/content/local-testing.md)
 - [Review findings and production-readiness backlog](docs/content/review-findings.md)
 
+The [P0 remediation plan](docs/reports/p0-remediation-plan.md#implementation-and-evidence)
+tracks storage safety changes since release 0.5.0. The
+[Linux validation handoff](docs/reports/linux-validation-handoff-p0-01-to-03.md)
+separates checks you can run without a cluster from the outstanding hardware tests.
+
 The published documentation is available at
 [distort-csi.dev](https://distort-csi.dev/).
 

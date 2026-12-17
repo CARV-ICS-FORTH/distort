@@ -1,6 +1,44 @@
-# Linux validation handoff for P0-01 through P0-03
+# Linux validation handoff for P0-01 through P0-07
 
-**P0-06 follow-up on 2026-12-17.** Local changes based on P0-05 commit
+**17 December 2026.** The local `dev` branch contains P0-01 through P0-06. The P0-07 source, tests and generated device CRD are still in the working tree. Checking out `136f5e6` alone omits cold cleanup. See the [implementation and evidence table](p0-remediation-plan.md#implementation-and-evidence) for the commit sequence and remaining gates.
+
+- **Next development task** is [P0-08](p0-remediation-plan.md#p0-08-backend-and-capacity-reservations). Start F34 and F37 with independent clients in envtest.
+- **Host-only validation** starts at [section 2](#2-run-native-checks-on-amd64-linux). It requires no cluster. The focused race run passed, including the F30/F31 API subtest. All five selected controller specs passed.
+- **Hardware sign-off** remains open for all seven packages. Sections 3–5 require the guarded disposable lab. Use a clean candidate containing P0-07 and record the actual commit and image ID. Check the target CPU compatibility issue under P0-04 first.
+
+## Local validation record
+
+### P0-07 working tree
+
+**17 December 2026.** Local changes based on P0-06 commit
+`136f5e6` passed Linux builds, lint, host tests, envtest, the race suite,
+repository contracts, CRD synchronization, Helm lint and rendering, and
+the Hugo build. The E2E package compiled with its build tag. No cluster,
+container or storage hardware was used.
+
+Before the fix, `TestF33ReinspectOriginalStoreAfterDelete` accepted a lost
+delete reply after the original store disappeared from inventory. The
+agent now waits for positive evidence from the original loaded store.
+Install the updated `NVMeDevice` CRD before upgrading agents. Check
+`status.spdkBindingFingerprint` while the controller is still visible.
+This supports cleanup across a same-boot agent restart. A reboot or driver
+change invalidates this evidence.
+
+| F33 local check | Observed result |
+|---|---|
+| Scripted target startup and delayed inventory | Empty store listing blocked progress. After loading `store-id`, one attach, one subsystem deletion and one UUID-specific lvol deletion changed `[lvol-uuid, sibling]` to `[sibling]`. Lost replies caused no duplicate mutation. |
+| Last volume, export already absent | Two passes issued one lvol delete. The original base and store remained visible. |
+| Fresh reconciler before every retry | Lost replies after revocation, unexport, lvol deletion and verification, followed by a failed finalizer write, preserved protection until the final successful pass. |
+| Kubernetes 1.35 envtest | A terminating 65 MiB request kept 68 MiB reserved. Free capacity returned from 10172 MiB to 10 GiB after release of the test finalizer. The binding fingerprint survived both status updates. |
+
+SPDK commands and hardware identities were simulated. Run the
+[F33 lab checks](../content/local-testing.md#p0-07-cold-spdk-cleanup-checks)
+on the guarded lab, including an independent store reload, sibling checksum,
+and F5 and F17. P0-08 covers backend and capacity reservations.
+
+### P0-06 at `136f5e6`
+
+**17 December 2026.** Local changes based on P0-05 commit
 `bc78c2b` passed Linux host tests, lint, Go builds and the race suite.
 Before the fix, `TestF32ClaimDrain/terminating` left the attachment in
 place with zero revocation calls. Both F32 envtest specs passed against
@@ -30,7 +68,9 @@ for live writer continuity, sibling checksums, target fencing, namespace
 deletion and agent outage recovery. Upgrade the CSI controller's claim
 read permission with the chart. P0-07 covers cold SPDK teardown.
 
-**P0-05 follow-up on 2026-12-17.** Local changes based on P0-04 commit
+### P0-05 at `bc78c2b`
+
+**17 December 2026.** Local changes based on P0-04 commit
 `81e8460` passed Linux host tests, envtest, race checks, lint and Go builds.
 Before the fix, the fake API accepted both stale deletes. The replacement
 partition disappeared and unpublish timed out waiting for the replacement
@@ -54,11 +94,15 @@ Follow the [conditional deletion checks](../content/local-testing.md#p0-05-condi
 for reproduction and pending lab coverage. No cluster or Docker container
 was used for P0-05.
 
-**Update on 2026-12-17 — P0-04 implemented locally, lab validation pending.** The working tree based on `eb2d7b3b56ad99540e305de4e841fec9d0d2d62a` passed native Linux amd64 builds, lint, host tests, envtest and the race suite with Go 1.26.8. The original F28 regression failed with `NSID 2 accepted: <nil>`. The new tests use simulated RPC responses and fake sysfs. See the [F28 lab checks](../content/local-testing.md#p0-04-exact-export-identity-checks) before sign-off.
+### P0-04 at `81e8460`
+
+**17 December 2026.** The working tree based on `eb2d7b3b56ad99540e305de4e841fec9d0d2d62a` passed native Linux amd64 builds, lint, host tests, envtest and the race suite with Go 1.26.8. The original F28 regression failed with `NSID 2 accepted: <nil>`. The new tests use simulated RPC responses and fake sysfs. See the [F28 lab checks](../content/local-testing.md#p0-04-exact-export-identity-checks) before sign-off.
 
 One isolated container using `kampia99/distort:0.5.0` (digest `sha256:994fe401cac93e5be11166726c4e6ff2f7cd3e3e9d9fe20f624cc955bf9c37e4`) confirmed the SPDK 26.01 headers and the CLI option `nvmf_subsystem_add_ns -n NSID`. The shipped `nvmf_tgt` exited with an illegal instruction on both `--version` and memory-only startup. No live RPC fixtures were captured. Check target compatibility on the lab CPU before deployment. This release image predates the working tree. All hardware gates below remain open.
 
-**Original handoff on 2026-12-16.** Test the three fixes together on `dev` through `a45b7334b184c628a80a3ca34402e70bc86a49a8`. Record the actual checkout SHA and deployed image ID.
+### P0-01 through P0-03
+
+The original 16 December handoff covered these three commits. Include them in the combined lab run.
 
 | Change | Linux evidence still needed |
 |---|---|
@@ -66,9 +110,11 @@ One isolated container using `kampia99/distort:0.5.0` (digest `sha256:994fe401ca
 | `2670384` P0-02 | F27 recovery of the original allocation and data on both backends, plus F4, F5 and F17 |
 | `a45b733` P0-03 | F26 isolation before formatting, preservation across restart, and integration of the new SPDK target RPC |
 
-The macOS-compatible race suite, envtest, contracts, Helm checks, Linux-targeted Go vet and standard lint passed. The SPDK callback test passed with simulated I/O. The full native CSI suite, image build, real SPDK I/O and hardware scenarios remain open. See the [remediation plan](p0-remediation-plan.md) for acceptance criteria.
+The macOS-compatible race suite, envtest, contracts, Helm checks, Linux-targeted Go vet and standard lint passed. The SPDK callback test passed with simulated I/O. Later Linux host runs included the native CSI suite. Building the candidate image, real SPDK I/O and the hardware scenarios remain open. See the [remediation plan](p0-remediation-plan.md) for acceptance criteria.
 
-## 1. Identify the cluster before doing anything else
+## 1. Optional read-only inventory for an authorized cluster
+
+Skip this section for host testing and when no cluster is available.
 
 **If the live cluster holds real workloads or data, use only the read-only inventory below on it.** Run the host tests separately. All deployment, reset, controller probes, hardware E2E and fault injection in this handoff belong exclusively in the repository's disposable three-node Vagrant/K3s lab. A live development or production cluster cannot substitute for that lab.
 
@@ -81,7 +127,7 @@ kubectl --context="$LIVE_CONTEXT" get nodes -o wide
 kubectl --context="$LIVE_CONTEXT" -n distort-system get deploy,ds,pods -o wide
 kubectl --context="$LIVE_CONTEXT" get nvmedevices,rdmastoragenodes -o wide
 kubectl --context="$LIVE_CONTEXT" get nvmedeviceclaims,nvmepartitions,nvmevolumeattachments -A -o wide
-kubectl --context="$LIVE_CONTEXT" get crd nvmepartitions.storage.distort.io -o yaml
+kubectl --context="$LIVE_CONTEXT" get crd nvmepartitions.storage.distort.io nvmedevices.storage.distort.io -o yaml
 ```
 
 Record unhealthy workloads, missing CRDs, stale readiness, terminating objects and existing volumes lacking stable identifiers. Before any future upgrade, inventory owners, UIDs, storage IDs, capacities and independent checksums. Finish in-flight allocations first. Older unfinished allocations without fresh initialization intent need review. Never add that intent manually or clear an existing volume. See [upgrade guidance](../content/using.md#upgrading-allocation-recovery).
@@ -90,18 +136,25 @@ Record unhealthy workloads, missing CRDs, stale readiness, terminating objects a
 
 ## 2. Run native checks on amd64 Linux
 
-Use a clean checkout in a separate Bash session from the live inventory. Start in the repository root. Use Go matching [go.mod](../../go.mod), a C compiler, Make, Helm 3 and the [lab prerequisites](../content/local-testing.md#host-prerequisites). Keep the same shell for the remaining command blocks. The lab targets overwrite the checkout’s `kubeconfig.yaml`. Use a separate checkout if that file holds an unrelated configuration. The log helper preserves failures through `tee`. Stop on any failure and collect diagnostics before retrying.
+Start in the repository root in a fresh Bash session. Use Go matching
+[go.mod](../../go.mod), a C compiler, Make, Helm 3 and Hugo. The
+[lab prerequisites](../content/local-testing.md#host-prerequisites),
+including Vagrant and VirtualBox, apply to sections 3–5.
+
+A working tree is sufficient for focused local checks. Record its changes
+alongside the base SHA. For release evidence, use a clean checkout containing
+every package under test. Keep the same shell for the remaining command
+blocks. The log helper preserves failures through `tee`. Stop on any failure
+and collect diagnostics before retrying.
 
 ```bash
 set -euo pipefail
 umask 077
 unset KUBECONFIG LOCAL_KUBECONFIG KUBECTL VAGRANT_NODES TEST_ENV_SKIP_IMAGE_BUILD
 unset DISTORT_RUN_KNOWN_FAILURES DISTORT_FINDING DISTORT_F26 DISTORT_F27 E2E_ARGS
-git fetch origin dev
-git switch dev
-git merge --ff-only origin/dev
-git merge-base --is-ancestor a45b7334b184c628a80a3ca34402e70bc86a49a8 HEAD
-test -z "$(git status --porcelain)"
+git status --short
+test -f internal/agent/spdk_cleanup.go
+test -f internal/agent/plugins/cleanup_test.go
 RUN_DIR=$(mktemp -d "$HOME/distort-linux-XXXXXXXX")
 echo "$RUN_DIR"
 run_logged() {
@@ -110,15 +163,15 @@ run_logged() {
   "$@" 2>&1 | tee "$RUN_DIR/$name.log"
 }
 { date -u; git rev-parse HEAD; uname -a; go version; helm version --short; } | tee "$RUN_DIR/host.txt"
-run_logged unit make test
-run_logged race make test-race
-run_logged lint make lint
-run_logged focused go test -count=1 -race -v -run '^TestF(26|27|29|42)' ./internal/agent/... ./internal/controller
-run_logged api go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F29 || F27 || F26'
-diff -qr config/crd/bases deploy/charts/distort/crds
-helm lint ./deploy/charts/distort
-helm template distort ./deploy/charts/distort --namespace distort-system >/dev/null
-git diff --exit-code
+git status --short > "$RUN_DIR/checkout.txt"
+run_logged host make test-ci
+KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)"
+export KUBEBUILDER_ASSETS
+run_logged focused go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|42)' ./internal/agent/... ./internal/controller ./internal/csi
+run_logged api go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F26 || F27 || F29 || F32 || F33'
+grep -F -- '--- PASS: TestF30F31ConditionalDelete/envtest ' "$RUN_DIR/focused.log"
+grep -E 'Ran [1-9][0-9]* of [0-9]+ Specs' "$RUN_DIR/api.log"
+git diff --check
 ```
 
 Require native CSI coverage including `TestIsMountPoint` and `TestNVMeConnectHonorsContextCancellation`. Use no macOS overlay or exclusions. F29 must show a single winning claim and rejection of stale release. The API must reject premature publication, phase rollback and changes to verified identities. If the one-second SPDK startup test times out, retain the failure and rerun `go test -count=1 -race ./internal/agent/plugins` alone. Report both outcomes.
@@ -127,9 +180,13 @@ Run the [standalone C callback test](../content/local-testing.md#p0-03-reuse-iso
 
 ## 3. Prepare the isolated Linux lab
 
+The lab targets overwrite the checkout’s `kubeconfig.yaml`. Use a separate checkout if that file holds an unrelated configuration.
+
 **Destructive boundary.** [The reset](../../vagrant/clean-node.sh) disconnects sessions, resets drivers and wipes NVMe metadata across the VMs, including namespace 2. It also deletes claims and partitions across namespaces. Confirm all storage is disposable, no physical disks are passed through, and boot media are excluded. Save any prior evidence first. Never override a failing guard.
 
 ```bash
+test -z "$(git status --porcelain)"
+git ls-files --error-unmatch internal/agent/spdk_cleanup.go internal/agent/plugins/cleanup_test.go
 export LOCAL_KUBECONFIG="$PWD/kubeconfig.yaml"
 export KUBECONFIG="$LOCAL_KUBECONFIG"
 export TEST_ENV_IMAGE_TAG="p0-$(git rev-parse --short=12 HEAD)"
@@ -152,9 +209,11 @@ kubectl -n distort-system get pods -l app.kubernetes.io/component=agent \
   -o 'custom-columns=NODE:.spec.nodeName,IMAGE:.spec.containers[0].image,ID:.status.containerStatuses[0].imageID' \
   | tee "$RUN_DIR/agents.txt"
 kubectl get crd nvmepartitions.storage.distort.io -o yaml > "$RUN_DIR/partition-crd.yaml"
+kubectl get crd nvmedevices.storage.distort.io -o yaml > "$RUN_DIR/device-crd.yaml"
+grep -F spdkBindingFingerprint "$RUN_DIR/device-crd.yaml"
 ```
 
-Confirm all three agents use the checkout's image. Check the installed CRD for `allocationPhase`, `Initializing`, `Initialized`, `initializationRequired`, `initializationDurationMillis`, GPT GUIDs and byte boundaries. A stock or cached SPDK target cannot perform the new initialization. Once SPDK starts during a test, verify `rpc_get_methods` includes `distort_lvol_initialize` using the provider agent's `/opt/spdk/scripts/rpc.py`. Check the image build log if the method is missing.
+Confirm all three agents use the checkout's image. Check the CSI controller can read device claims across namespaces. Follow the [upgrade order](../content/using.md#upgrading-allocation-recovery) for the CRDs, RBAC and binaries. Check the installed CRD for `allocationPhase`, `Initializing`, `Initialized`, `initializationRequired`, `initializationDurationMillis`, GPT GUIDs and byte boundaries. A stock or cached SPDK target cannot perform the new initialization. Once SPDK starts during a test, verify `rpc_get_methods` includes `distort_lvol_initialize` using the provider agent's `/opt/spdk/scripts/rpc.py`. Check the image build log if the method is missing.
 
 ## 4. Run the hardware checks in order
 
@@ -194,6 +253,15 @@ grep -E 'F26 (verified|minimum SPDK|after remount)' "$RUN_DIR/f26.log"
 ```
 
 Require two passing backend specs and eight completed cycles in total. Each backend covers ext4→ext4 and XFS→XFS at 432 MiB, plus ext4→XFS and XFS→ext4 at 352 MiB. Verify overlap using the kernel disk GUID, offsets and lengths or a positive SPDK reuse lower bound on the same thick store. Require every byte of C to read as zero before formatting, no old file after mount, and unchanged B and C hashes after remount. See the [F26 procedure](../content/local-testing.md#p0-03-reuse-isolation-checks).
+
+**D. P0-04 through P0-07.** Use independent fixtures and save the evidence from each run before resetting. The host scenario IDs below also identify manual lab procedures. A Ginkgo label alone will not exercise them.
+
+| Procedure | Required observation |
+|---|---|
+| [F28 exact export identity](../content/local-testing.md#p0-04-exact-export-identity-checks) | Capture target UUIDs, NSID, listener, ACL and consumer sysfs mapping. Reject a conflicting layout before access or filesystem probing. |
+| [F30 and F31 conditional deletion](../content/local-testing.md#p0-05-conditional-deletion-checks) | Check F4, sidecar retries and garbage collection. Replacement objects, host access and data survive stale requests. |
+| [F32 claim drain](../content/local-testing.md#p0-06-claim-drain-checks) | Trace writer I/O, explicit detach, ACL removal, exact storage deletion and last device release across namespaces. Repeat with an agent outage. |
+| [F33 cold teardown](../content/local-testing.md#p0-07-cold-spdk-cleanup-checks) | Confirm a live binding fingerprint first. Delete the last volume with a stopped target and repeat after agent restart. Independently reload the store, check sibling data and rerun F5 and F17. |
 
 ## 5. Separate fault runs and sign-off
 

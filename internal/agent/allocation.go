@@ -345,6 +345,9 @@ func (p *PartitionManager) verifyExportedStorage(ctx context.Context, part *stor
 			return err
 		}
 	}
-	_, err = p.revalidateDevice(ctx, part, device, resolved.targetBackendName)
-	return err
+	device, err = p.revalidateDevice(ctx, part, device, resolved.targetBackendName)
+	if err != nil || !observed.SPDK {
+		return err
+	}
+	return p.recordBackend(ctx, device, resolved.targetBackendName, observed)
 }

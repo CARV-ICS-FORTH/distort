@@ -201,6 +201,12 @@ spec:
                   the device.
                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                 x-kubernetes-int-or-string: true
+              spdkBindingFingerprint:
+                description: |-
+                  SPDKBindingFingerprint records a verified userspace driver link for
+                  same-boot cleanup after an agent restart. It cannot authorize a bind.
+                pattern: ^[a-f0-9]{64}$
+                type: string
               state:
                 default: Available
                 description: State represents the current lifecycle state of the device.

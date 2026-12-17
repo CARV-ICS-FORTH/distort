@@ -9,7 +9,8 @@ DISTORT is a Go/Kubebuilder project with hardware-facing agent code and a CSI da
 ## Prerequisites
 
 - Go 1.25.3 or newer, matching `go.mod`.
-- GNU Make, Git, Docker, Helm 3, and `kubectl`.
+- GNU Make, Git, a C compiler, Helm 3 and Hugo for host validation.
+- Docker for container builds and `kubectl` for cluster operations.
 - Kubebuilder/controller-generation tools installed through the Makefile when needed.
 - Vagrant 2.3+ and VirtualBox 7+ only when running the local hardware lab.
 
@@ -30,6 +31,7 @@ After changing API types or Kubebuilder markers, regenerate the checked-in artif
 ```bash
 make manifests
 make generate
+make sync-chart-crds
 ```
 
 Do not edit generated CRDs, RBAC, or `zz_generated.*.go` files by hand. Preserve all Kubebuilder scaffold markers.
@@ -66,7 +68,8 @@ Do not advertise an unfinished plugin in the CRD or Helm defaults. The repositor
 
 ## Contribution checklist
 
-- Keep generated files in sync with their source markers and API types.
+- Keep generated files and the chart CRDs in sync with their source markers and API types.
+- For P0 work, update `docs/reports/p0-remediation-plan.md` and the Linux validation handoff with the revision, local evidence and outstanding lab checks. Keep the dated audit as the baseline.
 - Use structured Kubernetes-style log messages.
 - Add or promote the relevant regression test into the green suite.
 - Update [Using DISTORT](/using/) for operator-visible behavior and [Review Findings](/review-findings/) for resolved or newly discovered risks.

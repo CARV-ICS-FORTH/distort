@@ -2,12 +2,14 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -93,6 +95,7 @@ type verifiedBinding struct {
 
 type controllerProbe struct {
 	verified   *sync.Map
+	cleanup    bool
 	driverLink func(string) (os.FileInfo, error)
 	scan       func(discoveryPolicy) ([]HardwareNVMe, error)
 	driver     func(string) (string, error)
@@ -109,6 +112,24 @@ func localControllerProbe() controllerProbe {
 		}
 		return filepath.Base(path), nil
 	}}
+}
+
+// A controller can be reopened after both processes exit only if the
+// original userspace driver link survived on this boot. The hash is a
+// continuity check, never a substitute for live postflight and store checks.
+func (probe controllerProbe) bindingFingerprint(device *storagev1alpha1.NVMeDevice, driver string, link os.FileInfo) (string, error) {
+	boot, err := readAttribute(filepath.Join(probe.usage.proc, "sys/kernel/random/boot_id"))
+	if err != nil || boot == "" {
+		return "", fmt.Errorf("cannot verify boot identity for SPDK controller: %v", err)
+	}
+	stat, ok := link.Sys().(*syscall.Stat_t)
+	if !ok || stat.Ino == 0 || link.Mode()&os.ModeSymlink == 0 || device.Status.ClaimRef == nil {
+		return "", fmt.Errorf("missing SPDK driver link or claim identity")
+	}
+	evidence := fmt.Sprintf("%q %q %q %q %q %q %q %d %d %d %d", boot, device.UID, device.Status.ClaimRef.UID,
+		device.Spec.NodeName, device.Spec.PCIAddress, device.Spec.SerialNumber, driver, device.Spec.TotalCapacity.Value(),
+		stat.Dev, stat.Ino, link.ModTime().UnixNano())
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(evidence))), nil
 }
 
 func (probe controllerProbe) previousBinding(device *storagev1alpha1.NVMeDevice, driver string) (HardwareNVMe, bool) {
@@ -142,6 +163,13 @@ func (probe controllerProbe) inspect(device *storagev1alpha1.NVMeDevice, partiti
 	// The unsafe discovery override must never authorize a driver change.
 	policy.unsafeMountInspection = false
 	policy.provisioningPCI = pci
+	var before os.FileInfo
+	if post && backend == spdkTargetBackend && probe.driverLink != nil {
+		before, err = probe.driverLink(pci)
+		if err != nil {
+			return HardwareNVMe{}, err
+		}
+	}
 	devices, err := probe.scan(policy)
 	if err != nil {
 		return HardwareNVMe{}, fmt.Errorf("incomplete NVMe inventory: %w", err)
@@ -161,17 +189,7 @@ func (probe controllerProbe) inspect(device *storagev1alpha1.NVMeDevice, partiti
 		match = d
 	}
 	if match.Name == "" {
-		// No setup/reset is allowed here. An established SPDK allocation may
-		// re-open its own userspace PCI function after nvmf_tgt lost its inventory.
-		// The live RPC identity must then pass postflight before storage operations.
-		if !post && backend == spdkTargetBackend && device.Status.ActiveBackend == backend &&
-			partition.Status.BackendVolumeID != "" && partition.Status.SPDKBaseBdev == device.Name+"n1" &&
-			userspaceDriver(driver) {
-			if prior, ok := probe.previousBinding(device, driver); ok {
-				return prior, nil
-			}
-		}
-		return HardwareNVMe{}, fmt.Errorf("controller %s serial %q absent from usable namespace 1 inventory", pci, device.Spec.SerialNumber)
+		return probe.reopenBinding(device, partition, driver, backend, post)
 	}
 	if err := probe.validateBinding(match, device, driver, backend, owned, post); err != nil {
 		return HardwareNVMe{}, err
@@ -181,9 +199,42 @@ func (probe controllerProbe) inspect(device *storagev1alpha1.NVMeDevice, partiti
 		if err != nil {
 			return HardwareNVMe{}, fmt.Errorf("read SPDK driver link: %w", err)
 		}
+		if before == nil || !os.SameFile(before, link) || !before.ModTime().Equal(link.ModTime()) {
+			return HardwareNVMe{}, fmt.Errorf("SPDK driver link changed during inspection")
+		}
 		probe.verified.Store(pci, verifiedBinding{hardware: match, driver: driver, deviceUID: string(device.UID), claimUID: string(device.Status.ClaimRef.UID), link: link})
 	}
 	return match, nil
+}
+
+func (probe controllerProbe) reopenBinding(device *storagev1alpha1.NVMeDevice, partition *storagev1alpha1.NVMePartition, driver, backend string, post bool) (HardwareNVMe, error) {
+	pci := device.Spec.PCIAddress
+	// No setup/reset is allowed here. An established SPDK allocation may
+	// re-open its own userspace PCI function after nvmf_tgt lost its inventory.
+	// The live RPC identity must then pass postflight before storage operations.
+	if !post && backend == spdkTargetBackend && device.Status.ActiveBackend == backend &&
+		partition.Status.BackendVolumeID != "" && partition.Status.SPDKBaseBdev == device.Name+"n1" &&
+		userspaceDriver(driver) {
+		if prior, ok := probe.previousBinding(device, driver); ok {
+			return prior, nil
+		}
+		if probe.cleanup && device.Status.SPDKBindingFingerprint != "" {
+			link, err := probe.driverLink(pci)
+			if err != nil {
+				return HardwareNVMe{}, err
+			}
+			fingerprint, err := probe.bindingFingerprint(device, driver, link)
+			if err != nil {
+				return HardwareNVMe{}, err
+			}
+			if fingerprint == device.Status.SPDKBindingFingerprint {
+				return HardwareNVMe{SPDK: true, Name: partition.Status.SPDKBaseBdev, PCIAddress: pci,
+					SerialNumber: device.Spec.SerialNumber, TotalBytes: device.Spec.TotalCapacity.Value()}, nil
+			}
+			return HardwareNVMe{}, fmt.Errorf("SPDK binding changed on %s, independently verify the original controller", pci)
+		}
+	}
+	return HardwareNVMe{}, fmt.Errorf("controller %s serial %q absent from usable namespace 1 inventory", pci, device.Spec.SerialNumber)
 }
 
 func userspaceDriver(driver string) bool {
@@ -247,6 +298,44 @@ func (p *PartitionManager) checkController(ctx context.Context, part *storagev1a
 	}
 	_, err = p.revalidateDevice(ctx, part, device, backend)
 	return d, err
+}
+
+// Keep API write failures separate from physical postflight failures. A
+// status conflict should retry, never quarantine a verified controller.
+func (p *PartitionManager) recordBackend(ctx context.Context, device *storagev1alpha1.NVMeDevice, backend string, observed HardwareNVMe) error {
+	fingerprint := device.Status.SPDKBindingFingerprint
+	if observed.SPDK {
+		value, ok := p.verifiedBindings.Load(observed.PCIAddress)
+		if !ok {
+			return fmt.Errorf("missing live SPDK driver verification")
+		}
+		binding := value.(verifiedBinding)
+		if binding.hardware != observed || binding.deviceUID != string(device.UID) || device.Status.ClaimRef == nil || binding.claimUID != string(device.Status.ClaimRef.UID) {
+			return fmt.Errorf("SPDK controller changed before recording binding")
+		}
+		probe := localControllerProbe()
+		if p.probe != nil {
+			probe = *p.probe
+		}
+		var err error
+		fingerprint, err = probe.bindingFingerprint(device, binding.driver, binding.link)
+		if err != nil {
+			return err
+		}
+	}
+	if device.Status.ActiveBackend == backend && device.Status.SPDKBindingFingerprint == fingerprint {
+		return nil
+	}
+	base := device.DeepCopy()
+	device.Status.ActiveBackend = backend
+	device.Status.SPDKBindingFingerprint = fingerprint
+	if err := p.Status().Patch(ctx, device, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
+	}
+	if device.Status.ActiveBackend != backend || device.Status.SPDKBindingFingerprint != fingerprint {
+		return fmt.Errorf("backend identity was not persisted, verify the NVMeDevice CRD")
+	}
+	return nil
 }
 
 func (p *PartitionManager) prepareController(ctx context.Context, part *storagev1alpha1.NVMePartition, device *storagev1alpha1.NVMeDevice, resolved resolvedPartitionPlugins) (HardwareNVMe, string, error) {

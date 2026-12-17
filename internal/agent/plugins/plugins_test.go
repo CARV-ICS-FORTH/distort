@@ -1089,7 +1089,7 @@ case "$1" in
   bdev_lvol_get_lvstores) printf '[{"uuid":"store-uuid","name":"lvs_base-n1","base_bdev":"base-n1"}]\n' ;;
   bdev_get_bdevs)
     if [ -f %q ]; then
-      printf '[{"name":"base-n1","claimed":true},{"name":"lvol-uuid","uuid":"lvol-uuid","claimed":%%s,"aliases":["lvs_base-n1/volume-id"],"block_size":4096,"num_blocks":16384,"driver_specific":{"lvol":{"lvol_store_uuid":"store-uuid"}}}]\n' "${F26_CLAIMED:-false}"
+      printf '[{"name":"base-n1","claimed":true},{"name":"lvol-uuid","uuid":"lvol-uuid","claimed":%%s,"aliases":["lvs_base-n1/volume-id"],"block_size":4096,"num_blocks":16384,"driver_specific":{"lvol":{"lvol_store_uuid":"store-uuid","base_bdev":"base-n1"}}}]\n' "${F26_CLAIMED:-false}"
     else
       printf '[{"name":"base-n1","claimed":true}]\n'
     fi ;;
@@ -1144,57 +1144,14 @@ esac`, state, state, deleted, state)
 	}
 }
 
-func TestSPDKLvolLegacyIdentityRecoversExactBdevAfterPartialDelete(t *testing.T) {
-	state := filepath.Join(t.TempDir(), "lvol-exists")
-	if err := os.WriteFile(state, nil, 0o600); err != nil {
-		t.Fatal(err)
+func TestSPDKLvolLegacyAliasAloneCannotAuthorizeDelete(t *testing.T) {
+	_, log := f28Target(t)
+	legacy := VolumeIdentity{BackendVolumeID: "lvs_base/volume"}
+	if err := (&SPDKLvolManager{}).DeleteVolume(t.Context(), "base", "base", "volume", legacy); err == nil {
+		t.Fatal("accepted a partial legacy allocation")
 	}
-	rpcBody := fmt.Sprintf(`
-case "$1" in
-  bdev_lvol_get_lvstores) printf '[{"uuid":"store-uuid","name":"actual-store","base_bdev":"actual-controller-n1"}]\n' ;;
-  bdev_get_bdevs)
-    if [ -f %q ]; then
-      printf '[{"name":"legacy-uuid","aliases":["actual-store/legacy-volume"]},{"name":"other-uuid","aliases":["other-store/legacy-volume"]}]\n'
-    else
-      printf '[{"name":"other-uuid","aliases":["other-store/legacy-volume"]}]\n'
-    fi ;;
-  bdev_lvol_delete) rm -f %q; printf 'response lost\n' >&2; exit 9 ;;
-  *) printf 'unexpected method %%s\n' "$1" >&2; exit 8 ;;
-esac`, state, state)
-	rpc := writeTestExecutable(t, t.TempDir(), "rpc.py", rpcBody)
-	oldExecutable := spdkRPCExecutable
-	spdkRPCExecutable = rpc
-	t.Cleanup(func() { spdkRPCExecutable = oldExecutable })
-
-	legacy := VolumeIdentity{BackendVolumeID: "actual-store/legacy-volume"}
-	if err := (&SPDKLvolManager{}).DeleteVolume(context.Background(), "guessed-controller", "guessed-controller", "legacy-volume", legacy); err != nil {
-		t.Fatalf("legacy cleanup did not verify partial deletion success: %v", err)
-	}
-}
-
-func TestSPDKLvolRefusesAliasReusedByDifferentUUID(t *testing.T) {
-	rpcBody := `
-case "$1" in
-  bdev_lvol_get_lvstores) printf '[{"uuid":"store-uuid","name":"store","base_bdev":"base-n1"}]\n' ;;
-  bdev_get_bdevs) printf '[{"name":"replacement-uuid","aliases":["store/volume-id"]}]\n' ;;
-  bdev_lvol_delete) printf 'unsafe delete called\n' >&2; exit 99 ;;
-  *) printf 'unexpected method %s\n' "$1" >&2; exit 8 ;;
-esac`
-	rpc := writeTestExecutable(t, t.TempDir(), "rpc.py", rpcBody)
-	oldExecutable := spdkRPCExecutable
-	spdkRPCExecutable = rpc
-	t.Cleanup(func() { spdkRPCExecutable = oldExecutable })
-
-	identity := VolumeIdentity{
-		BackendVolumeID: "store/volume-id",
-		VolumeStoreName: "store",
-		VolumeStoreUUID: "store-uuid",
-		VolumeName:      "volume-id",
-		VolumeUUID:      "deleted-original-uuid",
-	}
-	err := (&SPDKLvolManager{}).DeleteVolume(context.Background(), "base-n1", "base-n1", "volume-id", identity)
-	if err == nil || !strings.Contains(err.Error(), "only some persisted SPDK identifiers resolve") {
-		t.Fatalf("reused alias was not rejected safely: %v", err)
+	if _, err := os.Stat(log); !os.IsNotExist(err) {
+		t.Fatal("issued a mutating RPC for an unverified legacy allocation")
 	}
 }
 
@@ -1254,36 +1211,6 @@ func TestSPDKLvolOperationsHonorCanceledContext(t *testing.T) {
 	}
 	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
 		t.Fatalf("canceled operations executed SPDK RPC; stat error=%v", err)
-	}
-}
-
-func TestSPDKUnexportVerifiesSubsystemAbsentAfterLostDeleteResponse(t *testing.T) {
-	state := filepath.Join(t.TempDir(), "subsystem-exists")
-	if err := os.WriteFile(state, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	rpcBody := fmt.Sprintf(`
-case "$1" in
-  nvmf_get_subsystems)
-    if [ -f %q ]; then
-      printf '[{"nqn":"nqn.test:volume"}]\n'
-    else
-      printf '[]\n'
-    fi ;;
-  nvmf_delete_subsystem) rm -f %q; printf 'response lost\n' >&2; exit 9 ;;
-  *) printf 'unexpected method %%s\n' "$1" >&2; exit 8 ;;
-esac`, state, state)
-	rpc := writeTestExecutable(t, t.TempDir(), "rpc.py", rpcBody)
-	oldExecutable := spdkRPCExecutable
-	spdkRPCExecutable = rpc
-	t.Cleanup(func() { spdkRPCExecutable = oldExecutable })
-
-	backend := &SPDKBackend{}
-	if err := backend.UnexportVolume(context.Background(), "nqn.test:volume"); err != nil {
-		t.Fatalf("UnexportVolume did not accept verified partial success: %v", err)
-	}
-	if err := backend.UnexportVolume(context.Background(), "nqn.test:volume"); err != nil {
-		t.Fatalf("idempotent UnexportVolume returned error: %v", err)
 	}
 }
 

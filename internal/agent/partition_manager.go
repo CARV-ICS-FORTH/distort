@@ -613,7 +613,13 @@ func (p *PartitionManager) reconcilePartitionDeletion(
 	// physical deletion. Preserve the finalizer and the operator's evidence.
 	phase := partition.Status.AllocationPhase
 	if phase == allocationPlanned || phase == allocationPreparing {
-		if backendVolumeIdentity(partition.Status) != (plugins.VolumeIdentity{}) || partition.Status.NQN != "" {
+		if err := validateInitialization(partition.Status); err != nil {
+			return err
+		}
+		if err := (allocation{part: partition}).validateOwner(); err != nil {
+			return err
+		}
+		if backendVolumeIdentity(partition.Status) != (plugins.VolumeIdentity{}) {
 			return fmt.Errorf("conflicting storage evidence during deletion")
 		}
 		if err := p.clearInactiveBackend(ctx, partition, resolved.targetBackendName); err != nil {
@@ -635,6 +641,12 @@ func (p *PartitionManager) reconcilePartitionDeletion(
 	}
 	if nqn == "" {
 		nqn = volumeidentity.NQN(externalID)
+	}
+	if target, ok := resolved.targetBackend.(cleanupTarget); ok {
+		if err := p.deleteSPDKAllocation(ctx, partition, resolved, target, nqn); err != nil {
+			return err
+		}
+		return p.finishPartitionDeletion(ctx, key, partition)
 	}
 	if err := resolved.targetBackend.UnexportVolume(ctx, nqn); err != nil {
 		logger.Error(err, "Failed to unexport NVMe target", "nqn", nqn)
@@ -784,12 +796,8 @@ func (p *PartitionManager) provisionPartition(
 	if err != nil {
 		return p.rejectUnauthorizedProvisioning(ctx, partition, err)
 	}
-	if device.Status.ActiveBackend == "" {
-		base := device.DeepCopy()
-		device.Status.ActiveBackend = resolved.targetBackendName
-		if err := p.Status().Patch(ctx, device, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
-			return p.retryableProvisioningFailure(ctx, partition, "DeviceStatusUpdateFailed", err)
-		}
+	if err := p.recordBackend(ctx, device, resolved.targetBackendName, observed); err != nil {
+		return p.retryableProvisioningFailure(ctx, partition, "DeviceStatusUpdateFailed", err)
 	}
 	if err := p.confirmStorageDevice(ctx, partition, device, observed); err != nil {
 		return p.terminalProvisioningFailure(ctx, partition, postflightFailure, err)

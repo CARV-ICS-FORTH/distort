@@ -87,6 +87,12 @@ type NVMeDeviceStatus struct {
 	// +optional
 	ActiveBackend string `json:"activeBackend,omitempty"`
 
+	// SPDKBindingFingerprint records a verified userspace driver link for
+	// same-boot cleanup after an agent restart. It cannot authorize a bind.
+	// +kubebuilder:validation:Pattern=`^[a-f0-9]{64}$`
+	// +optional
+	SPDKBindingFingerprint string `json:"spdkBindingFingerprint,omitempty"`
+
 	// Conditions represent the current state of the NVMeDevice resource.
 	// +listType=map
 	// +listMapKey=type

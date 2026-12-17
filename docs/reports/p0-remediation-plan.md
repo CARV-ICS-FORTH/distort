@@ -1,6 +1,8 @@
 # DISTORT P0 storage safety remediation plan
 
-**Status** — Proposed work only. No implementation or test changes are included. All acceptance items are open.
+**Status on 17 December 2026.** P0-01 through P0-06 are committed on the local `dev` branch. P0-07 is implemented and tested in the working tree based on `136f5e6`. No package has full hardware sign-off. The production decision remains **no-go**.
+
+**Next work is [P0-08](#p0-08-backend-and-capacity-reservations).** Start with F34 and F37 in envtest. The [Linux validation handoff](linux-validation-handoff-p0-01-to-03.md) records the local evidence and the separate lab work for P0-01 through P0-07.
 
 **Baseline** — [Audit of 16 December 2026](audit-2026-12-16.md), revision `51402d96df4003ae0496e0d496b2f4ba867dcdfb`, version 0.5.0. The findings identify source-level gaps and risks. Reproduce the relevant behavior before claiming a runtime failure.
 
@@ -8,7 +10,7 @@
 
 ## 1. Scope and sequencing
 
-The ten P0 priorities in audit section 11 map to work packages below. The plan also includes every P0 scenario in audit section 8. F25 is an existing guarded test. F26–F50 are proposed audit IDs. No command currently selects a proposed test. The additional safety work under B10, B12, B16, B18, B24 and B28 is limited to dependencies of these P0 fixes. The broader P1 backlog remains open.
+The ten P0 priorities in audit section 11 map to work packages below. The plan also includes every P0 scenario in audit section 8. F25 remains a guarded hardware test. F26–F33 and F42 now have host coverage. Selection varies by test layer. See the [coverage and selection guide](../content/testing.md#p0-storage-safety-coverage). The additional safety work under B10, B12, B16, B18, B24 and B28 is limited to dependencies of these P0 fixes. The broader P1 backlog remains open.
 
 | Order | Work package | Audit findings | Required scenarios | Depends on | Suggested owner |
 |---|---|---|---|---|---|
@@ -24,7 +26,22 @@ The ten P0 priorities in audit section 11 map to work packages below. The plan a
 | 10 | [P0-10 Single-writer takeover](#p0-10-single-writer-takeover) | B06, B07, D07 | F25, F36 | 04–07, 09 | CSI and both targets |
 | 11 | [P0-11 Recovery acceptance](#p0-11-recovery-acceptance) | B02, B08, disaster recovery | F44, F50 | 01–10 | Integration and operations |
 
-Orders indicate suggested review order. Conditional deletion can proceed independently of physical-device work. Design the shared ownership and reservation model early. Integrate and test all dependencies before accepting a work package.
+### Implementation and evidence
+
+The package sections below retain the original requirements and acceptance scenarios. The table records what has been implemented and the evidence still needed. Follow each scenario link for its reproduction steps.
+
+| Package | Revision | Local evidence | Outstanding lab evidence |
+|---|---|---|---|
+| P0-01 | `c8425bf` | [F29 and F42](../content/local-testing.md#p0-01-physical-safety-checks) cover claim conflicts, device identity and host use with simulated hardware. | Validate host visibility from the deployed agent, driver transitions and adjacent namespace safety. |
+| P0-02 | `2670384` | [F27](../content/local-testing.md#p0-02-allocation-recovery-checks) covers interrupted creation, identity mismatch and recovery without replacement. | Recover both backends and compare filesystem UUIDs and hashes. Repeat F4, F5 and F17. |
+| P0-03 | `a45b733` | [F26](../content/local-testing.md#p0-03-reuse-isolation-checks) covers initialization intent, zero verification, interruption and simulated SPDK I/O. | Verify the custom RPC, reused extents before formatting, sibling hashes and remounts on both backends. |
+| P0-04 | `81e8460` | [F28](../content/local-testing.md#p0-04-exact-export-identity-checks) checks SPDK namespace and listener identity and CSI sysfs mappings with fixtures. | Capture live SPDK 26.01 responses, match consumer device numbers and confirm data after repair. |
+| P0-05 | `bc78c2b` | [F30 and F31](../content/local-testing.md#p0-05-conditional-deletion-checks) exercise UID and version conflicts, replacement lifetimes and grant ordering against the API server. | Check sidecar retries, garbage collection and replacement access and data during F4 and attachment tests. |
+| P0-06 | `136f5e6` | [F32](../content/local-testing.md#p0-06-claim-drain-checks) traces claim ownership and finalizers through two namespaces, simulated ACL removal and lost replies. | Verify continued I/O during drain, actual revocation, namespace deletion, agent outage and sibling checksums. |
+| P0-07 | Working tree | [F33](../content/local-testing.md#p0-07-cold-spdk-cleanup-checks) covers same-boot controller recovery, conflicting inventories, repeat deletion and capacity retention. | Delete the last volume with a stopped target, repeat after agent restart, independently reload the store, verify a sibling and rerun F5 and F17. |
+| P0-08–11 | Planned | F34 and F37 are next. F35, F36, F44 and F50 remain planned. F25 has a guarded test. | Manager overlap, mount integrity, ordered writer takeover and recovery under provider or metadata loss. |
+
+The P0-04 release-container probe stopped with an illegal instruction before live RPC capture. Use a candidate image built from the reviewed checkout and verify CPU compatibility before running the lab suite. Host checks can proceed independently.
 
 ### Baseline and test discipline
 
@@ -45,7 +62,7 @@ Orders indicate suggested review order. Conditional deletion can proceed indepen
 
 ## P0-01 Physical device safety
 
-**Location** — [Discovery](../../internal/agent/nvme_discovery.go#L183), [reporter](../../internal/agent/reporter.go#L225), [claim binding](../../internal/controller/nvmedeviceclaim_controller.go#L191), [agent provisioning](../../internal/agent/partition_manager.go#L639), [SPDK setup](../../internal/agent/plugins/backend_spdk.go#L251) and [kernel setup](../../internal/agent/plugins/backend_kernel.go#L32).
+**Location** — [Discovery](../../internal/agent/nvme_discovery.go), [controller verification](../../internal/agent/device_guard.go), [host use](../../internal/agent/host_usage.go) and [claim binding](../../internal/controller/nvmedeviceclaim_controller.go).
 
 **Required behavior.** Only the exact authorized, eligible physical controller can change ownership or driver. Discovery alone must have no destructive side effects.
 
@@ -60,7 +77,7 @@ Orders indicate suggested review order. Conditional deletion can proceed indepen
 
 | Test | Setup and fault | Required result |
 |---|---|---|
-| F29 unit | Extend [agent tests](../../internal/agent/partition_manager_test.go#L298) with swapped PCI slot, wrong serial, same serial on two controllers, missing NSID 1, changed policy, stale claim UID and missing inventory | Zero bind, reset, wipe, partition, lvol or export calls. Reason identifies the failed check |
+| F29 unit | Extend [agent tests](../../internal/agent/partition_manager_test.go) with swapped PCI slot, wrong serial, same serial on two controllers, missing NSID 1, changed policy, stale claim UID and missing inventory | Zero bind, reset, wipe, partition, lvol or export calls. Reason identifies the failed check |
 | F29 envtest | Pause two claim reconcilers after reading one available device. Race acquisition, then release the old UID after a new owner binds | One owner wins. Stale writes conflict. No incorrect release or simultaneous active claims after reconciliation |
 | F29 unit and lab | Change the observed binding between preflight and postflight. Repeat with a valid device and an unchanged existing allocation | Mismatch blocks storage mutation. Valid provisioning works. Recovery preserves the known disk |
 | F42 lab | On disposable virtual controllers, exercise a host-only mount, mounted child partition, active second namespace, swap, a stacked-device holder and inspection failure. Include an unused control device | Agent sees each disqualifier from its real Pod. No affected controller changes driver or contents. The control device remains eligible |
@@ -69,7 +86,7 @@ Orders indicate suggested review order. Conditional deletion can proceed indepen
 
 ## P0-02 Allocation and recovery
 
-**Location** — [Partition status](../../api/v1alpha1/nvmepartition_types.go#L109), [authorization](../../internal/agent/partition_manager.go#L222), [recovery path](../../internal/agent/partition_manager.go#L548), [kernel manager](../../internal/agent/plugins/vol_partition.go#L246) and [SPDK manager](../../internal/agent/plugins/vol_spdk_lvol.go#L87).
+**Location** — [Partition status](../../api/v1alpha1/nvmepartition_types.go), [allocation state machine](../../internal/agent/allocation.go) and [storage inspection](../../internal/agent/plugins/inspect.go).
 
 **Required behavior.** An existing volume may recover its original storage and rebuild an export. It may never silently receive a replacement allocation.
 
@@ -90,7 +107,7 @@ Orders indicate suggested review order. Conditional deletion can proceed indepen
 
 **F27 tests**
 
-- Extend [existing recovery tests](../../internal/agent/partition_manager_test.go#L494). Inject missing kernel partition, changed partition GUID, swapped extent, missing SPDK store, alias reused under a different UUID, capacity drift, unavailable RPC and partial inventory. Assert zero create, wipe, format or export calls on unverified storage.
+- Run the [recovery tests](../../internal/agent/allocation_test.go). Inject missing kernel partition, changed partition GUID, swapped extent, missing SPDK store, alias reused under a different UUID, capacity drift, unavailable RPC and partial inventory. Assert zero create, wipe, format or export calls on unverified storage.
 - Fail after every external operation and before each status write. Restart with a fresh reconciler. Require at most one allocation, original identity retention and no duplicate initialization after data becomes visible.
 - In the lab, write and sync a checksum corpus, remove only the runtime export, then recover. Verify unchanged backend identifiers, filesystem UUID and checksums. Simulate unavailable backing media separately. Restoration of original media must recover the same data. The missing-media case must never return a newly usable empty PV.
 
@@ -98,7 +115,7 @@ Orders indicate suggested review order. Conditional deletion can proceed indepen
 
 ## P0-03 Reuse isolation
 
-**Location** — [Kernel allocation and deletion](../../internal/agent/plugins/vol_partition.go#L246), [SPDK allocation](../../internal/agent/plugins/vol_spdk_lvol.go#L149), [filesystem preservation](../../internal/csi/node_server.go#L470) and [F3](../../test/e2e/regression_e2e_test.go#L368).
+**Location** — [Initialization](../../internal/agent/initialization.go), [backend checks](../../internal/agent/plugins/initialize.go), [SPDK callback](../../internal/agent/plugins/spdk/initialize.c) and [reuse tests](../../test/e2e/reuse_isolation_test.go).
 
 **Required behavior.** A newly authorized allocation exposes no previous owner's readable contents. Existing volumes retain their data across retries, restart and remount.
 
@@ -120,7 +137,7 @@ Orders indicate suggested review order. Conditional deletion can proceed indepen
 
 ## P0-04 Exact export identity
 
-**Location** — [SPDK subsystem model and inspection](../../internal/agent/plugins/backend_spdk.go#L377), [kernel reference checks](../../internal/agent/plugins/backend_kernel.go#L274), [initiator discovery](../../internal/csi/nvme.go#L128).
+**Location** — [SPDK inspection](../../internal/agent/plugins/backend_spdk.go), [kernel checks](../../internal/agent/plugins/backend_kernel.go) and [initiator discovery](../../internal/csi/nvme.go).
 
 **Implementation steps**
 
@@ -130,15 +147,15 @@ Orders indicate suggested review order. Conditional deletion can proceed indepen
 
 **F28 tests**
 
-- Extend [SPDK export tests](../../internal/agent/plugins/plugins_test.go#L883) with absent/zero NSID, expected bdev only at NSID 2, unexpected NSID 1 plus correct NSID 2, extra namespace, duplicate alias, wrong lvol UUID, missing listener, malformed response and RPC timeout. Only the single verified mapping may pass.
-- Extend [CSI NVMe tests](../../internal/csi/nvme_test.go) with reordered controller numbers, multiple paths, missing namespace and wrong NQN. No probe, format or mount may run on ambiguity.
+- Run the [SPDK export tests](../../internal/agent/plugins/plugins_test.go) with absent/zero NSID, expected bdev only at NSID 2, unexpected NSID 1 plus correct NSID 2, extra namespace, duplicate alias, wrong lvol UUID, missing listener, malformed response and RPC timeout. Only the single verified mapping may pass.
+- Run the [CSI NVMe tests](../../internal/csi/nvme_test.go) with reordered controller numbers, multiple paths, missing namespace and wrong NQN. No probe, format or mount may run on ambiguity.
 - In the isolated lab, compare target RPC inventory and consumer sysfs to the persisted UUIDs. Exercise safe export reconstruction and verify original data. Use a disposable fixture for deliberately invalid layouts. Require refusal before client access.
 
 **Exit evidence** — Redacted RPC fixtures from the pinned SPDK version, namespace mappings, RPC traces proving no mutation on observation failure and consumer-side data checks.
 
 ## P0-05 Conditional deletion
 
-**Location** — [CSI partition deletion](../../internal/csi/controller_server.go#L362), [attachment publish and unpublish](../../internal/csi/controller_attachment.go#L21), [agent attachment cleanup](../../internal/agent/partition_manager.go#L165).
+**Location** — [CSI partition deletion](../../internal/csi/controller_server.go), [publish and unpublish](../../internal/csi/controller_attachment.go), [grant reservation](../../internal/attachment/identity.go) and [agent reconciliation](../../internal/agent/partition_manager.go).
 
 **Implementation steps**
 
@@ -156,26 +173,26 @@ Orders indicate suggested review order. Conditional deletion can proceed indepen
 | F31 | Pause old unpublish or forced revoke after authorization. Replace attachment A with B at the same name, then resume | B retains UID, ACL, status and finalizer. A's waiter exits without waiting for B to disappear |
 | F31 | Revoke the annotation before delete, inject a resource-version conflict and repeat duplicate RPCs, including empty-node unpublish | Re-evaluation respects current authorization. No stale takeover and no duplicate ownership |
 
-Use API interceptors to assert delete preconditions in [CSI tests](../../internal/csi/controller_server_test.go#L651). Repeat against envtest for actual API enforcement. Include before-read, in-gap and during-wait variants. Re-run F4 and the existing attachment tests.
+Use API interceptors to assert delete preconditions in [conditional deletion tests](../../internal/csi/conditional_delete_test.go). Repeat against envtest for actual API enforcement. Include before-read, in-gap and during-wait variants. Re-run F4 and the existing attachment tests.
 
 **Exit evidence** — Ordered API trace showing original/replacement UIDs, conditional requests, conflicts and unchanged replacement state.
 
 ## P0-06 Revocation during claim deletion
 
-**Location** — [Claim finalizer](../../internal/controller/nvmedeviceclaim_controller.go#L146), [agent authorization](../../internal/agent/partition_manager.go#L222), [attachment reconciliation](../../internal/agent/partition_manager.go#L126) and [CSI delete guard](../../internal/csi/controller_server.go#L394).
+**Location** — [Claim finalizer](../../internal/controller/nvmedeviceclaim_controller.go), [attachment drain](../../internal/agent/drain.go), [target revocation](../../internal/agent/plugins/revoke.go) and [CSI publish guard](../../internal/csi/controller_attachment.go).
 
 **Required behavior.** A terminating claim prevents fresh allocations and grants. An existing user can still drain safely. Revocation and verified cleanup must be possible without a fresh provisioning authorization.
 
 **Implementation steps**
 
-1. Separate authorization to allocate, restore, grant, revoke and destroy. Handle an attachment deletion request before the active-claim check that currently prevents progress. Restrict revocation to the exact partition, attachment lifetime and verified target.
+1. Separate authorization to allocate, restore, grant, revoke and destroy. Handle an attachment deletion request before the active-claim check. Restrict revocation to the exact partition, attachment lifetime and verified target.
 2. Maintain existing access during orderly drain according to a documented policy. Block competing grants. A deleting claim must not implicitly remove mounted data or permit a new allocation.
 3. Confirm provider-side revocation before releasing the attachment finalizer. Confirm unexport and backing cleanup before releasing partition protection and capacity. Release claim ownership last, conditionally on the original UID. Keep missing or ambiguous dependencies visible.
 4. Trigger reconciliation on dependent changes and retain a bounded retry for outages. Surface what a finalizer is waiting for and which recovery step is safe.
 
 **F32 tests**
 
-- In [agent unit fixtures](../../internal/agent/partition_manager_test.go#L245), use a terminating claim with live partitions and both active and deleting attachments. Verify no create or new grant. A verified detach may proceed. Reject a stale attachment or foreign NQN.
+- In [agent drain fixtures](../../internal/agent/drain_test.go), use a terminating claim with live partitions and both active and deleting attachments. Verify no create or new grant. A verified detach may proceed. Reject a stale attachment or foreign NQN.
 - In envtest, run the claim, partition and attachment paths in controlled orders. Include deletion of claim first, concurrent deletion, missing claim, replacement UID, multiple volumes, two namespaces and repeated reconciliation after a lost response. Verify finalizer order and ownership retention.
 - In the lab, delete the claim while a Pod is writing, then orderly drain the Pod and delete the PVC. Repeat during namespace deletion and a temporary agent outage. Check the surviving volume in a multi-volume case. Require eventual cleanup after dependencies recover, without manually stripping finalizers.
 
@@ -183,7 +200,7 @@ Use API interceptors to assert delete preconditions in [CSI tests](../../interna
 
 ## P0-07 Cold SPDK teardown
 
-**Location** — [Deletion orchestration](../../internal/agent/partition_manager.go#L471), [unexport](../../internal/agent/plugins/backend_spdk.go#L598), [lvol selection and deletion](../../internal/agent/plugins/vol_spdk_lvol.go#L218).
+**Location** — [Cleanup controller](../../internal/agent/spdk_cleanup.go), [binding fingerprint](../../internal/agent/device_guard.go), [SPDK startup and unexport](../../internal/agent/plugins/backend_spdk.go) and [lvol verification](../../internal/agent/plugins/vol_spdk_lvol.go).
 
 **Required behavior.** Success means the intended export and allocation are conclusively absent. An empty RPC listing from a daemon that has not loaded the required controller is inconclusive.
 
@@ -196,7 +213,7 @@ Use API interceptors to assert delete preconditions in [CSI tests](../../interna
 
 **F33 tests**
 
-- Extend [teardown retries](../../internal/agent/partition_manager_test.go#L720) and [lvol identity tests](../../internal/agent/plugins/plugins_test.go#L1033) with stopped daemon, transient RPC failure, empty startup inventory, delayed store loading, missing controller, wrong store, alias collision and partial identity. Require no false success or destructive call on incomplete evidence.
+- Extend [teardown retries](../../internal/agent/spdk_cleanup_test.go) and [lvol identity tests](../../internal/agent/plugins/cleanup_test.go) with stopped daemon, transient RPC failure, empty startup inventory, delayed store loading, missing controller, wrong store, alias collision and partial identity. Require no false success or destructive call on incomplete evidence.
 - Inject failures after revocation, unexport, lvol deletion and final verification, including lost responses. Restart the reconciler after every failure. Only the exact intended object may disappear.
 - In the lab, request deletion of the last SPDK volume while the daemon is stopped so another volume cannot incidentally restart it. Repeat with a sibling volume and after an agent restart. Independently reload the original store, inspect its contents and verify the sibling's checksum.
 
@@ -204,7 +221,11 @@ Use API interceptors to assert delete preconditions in [CSI tests](../../interna
 
 ## P0-08 Backend and capacity reservations
 
-**Location** — [Scheduler](../../internal/controller/nvmepartition_controller.go#L183), [capacity calculation](../../internal/controller/nvmedevice_controller.go#L41), [agent backend lock](../../internal/agent/partition_manager.go#L646), [backend release](../../internal/agent/partition_manager.go#L447).
+**Location** — [Scheduler](../../internal/controller/nvmepartition_controller.go), [capacity calculation](../../internal/controller/nvmedevice_controller.go), [backend assignment](../../internal/agent/device_guard.go) and [release](../../internal/agent/partition_manager.go).
+
+**Starting point.** The current scheduler uses a per-process device mutex. The agent records `activeBackend` after setup. F33 confirms that a terminating partition still counts toward capacity, but independent managers can still race. The P0-07 binding fingerprint records physical continuity only.
+
+**First local checks.** Reproduce the mixed-backend race before either agent runs, then synchronize two independent managers after they read the same free capacity. Preserve the failing traces before choosing the reservation design. Neither test needs a cluster.
 
 **Required invariants**
 
@@ -225,7 +246,7 @@ Use API interceptors to assert delete preconditions in [CSI tests](../../interna
 |---|---|---|
 | F34 | Hold agent startup. Submit kernel and SPDK partitions for one empty disk concurrently in both arrival orders | One backend wins. Other request remains unassigned or selects a compatible disk. No attempt to bind the losing backend |
 | F34 | Repeat with active backend empty, existing commitments pending, failing, terminating or cleaning up | No incompatible admission until safe release. Same-backend capacity remains usable |
-| F37 | Extend [F6](../../internal/controller/nvmepartition_controller_test.go#L438) with two independent reconcilers, clients and mutex maps. Synchronize after both read 1 GiB free. Request two 700 MiB volumes | Exactly one reservation and assignment, at most 1 GiB committed throughout |
+| F37 | Extend [F6](../../internal/controller/nvmepartition_controller_test.go) with two independent reconcilers, clients and mutex maps. Synchronize after both read 1 GiB free. Request two 700 MiB volumes | Exactly one reservation and assignment, at most 1 GiB committed throughout |
 | F37 | Exercise rounding boundaries, identical request retries, replacement UIDs, competing devices, changed claim and leader loss after each write | No duplicate reservation, overcommit or grant lacking a valid reservation. Restart converges without freeing uncertain storage |
 | F37 | Repeat with independent manager processes in the isolated lab during handoff and delayed cleanup | Observe every reservation transition and actual backend allocation. No interval violates either invariant |
 
@@ -235,7 +256,7 @@ Use envtest barriers around reads and writes, including injected conflicts again
 
 ## P0-09 Staging mount integrity
 
-**Location** — [Node operations](../../internal/csi/node_server.go#L239), [publish](../../internal/csi/node_server.go#L356), [bind mount](../../internal/csi/node_server.go#L535), [mount verification](../../internal/csi/mountinfo.go#L97).
+**Location** — [Stage, publish and bind operations](../../internal/csi/node_server.go) and [mount verification](../../internal/csi/mountinfo.go).
 
 **Required behavior.** Publishing is allowed only from the verified staging mount of this volume. An ordinary directory, another volume's staging mount or a stale path cannot satisfy the request.
 
@@ -248,7 +269,7 @@ Use envtest barriers around reads and writes, including injected conflicts again
 
 **F35 tests**
 
-- Extend [mountinfo](../../internal/csi/mountinfo_test.go) and [node request tests](../../internal/csi/node_request_test.go#L455). Include an existing empty directory, unrelated filesystem, wrong volume with matching filesystem, mismatched device, unreadable mountinfo, wrong mount root and stale bind. Assert no bind command on failed validation.
+- Extend [mountinfo](../../internal/csi/mountinfo_test.go) and [node request tests](../../internal/csi/node_request_test.go). Include an existing empty directory, unrelated filesystem, wrong volume with matching filesystem, mismatched device, unreadable mountinfo, wrong mount root and stale bind. Assert no bind command on failed validation.
 - Inject loss or replacement of the staging mount between check and bind. Race publish with unstage, cancel during remount, and repeat correct read-only and writable publishes. Require no leaked bind, unexpected disconnect or disruption of a sibling mount.
 - In the guarded Linux lab, remove a disposable staging mount while leaving its directory, issue publish, inspect both host and Pod mount tables and check a host-directory sentinel. Require refusal and zero host fallback writes. Restage and confirm persistence across CSI restart.
 
@@ -256,7 +277,7 @@ Use envtest barriers around reads and writes, including injected conflicts again
 
 ## P0-10 Single-writer takeover
 
-**Location** — [Controller attachment](../../internal/csi/controller_attachment.go), [agent access reconciliation](../../internal/agent/partition_manager.go#L126), [SPDK ACLs](../../internal/agent/plugins/backend_spdk.go#L541), [kernel ACLs](../../internal/agent/plugins/backend_kernel.go#L375), [existing guarded F25](../../test/e2e/regression_e2e_test.go#L600).
+**Location** — [Controller attachment](../../internal/csi/controller_attachment.go), [agent access reconciliation](../../internal/agent/partition_manager.go), [SPDK ACLs](../../internal/agent/plugins/backend_spdk.go), [kernel ACLs](../../internal/agent/plugins/backend_kernel.go), [existing guarded F25](../../test/e2e/regression_e2e_test.go).
 
 **Required behavior.** The current owner retains exclusive write access until verified revocation. A replacement must remain blocked whenever fencing is uncertain. Preserve the documented requirement for an administrator to fence the old node before approving forced takeover. A lost heartbeat or unreachable API is insufficient.
 
@@ -306,18 +327,16 @@ This work validates the combined fixes against failures spanning more than one c
 
 ## 2. Validation and release procedure
 
-These are future validation commands, not a record of execution. Use a disposable Linux checkout with the dependencies in the [audit](audit-2026-12-16.md#10-linux-validation-requirements). Record all results against the implementation commit.
+Use these commands for release verification. See the [handoff](linux-validation-handoff-p0-01-to-03.md) for recorded results. Use a disposable Linux checkout with the dependencies in the [audit](audit-2026-12-16.md#10-linux-validation-requirements). Record all results against the implementation commit.
 
 ### Host validation
 
 ```sh
 make test-ci
-make test-regression
-make test-race
 go tool cover -func=cover.out
 ```
 
-The CI target includes the race suite. An extra race run is useful after timing-sensitive changes. Run focused unit and envtest cases repeatedly with independent clients. Measure coverage of new refusal, retry and recovery paths. An empty selection or skipped acceptance case cannot count as a pass.
+The CI target includes the race suite and compiles the tagged E2E package. Use the [focused host commands](../content/testing.md#p0-storage-safety-coverage) for the new F-series regressions. An extra race run is useful after timing-sensitive changes. Run focused unit and envtest cases repeatedly with independent clients. Measure coverage of new refusal, retry and recovery paths. An empty selection or skipped acceptance case cannot count as a pass.
 
 ### Guarded lab validation
 
@@ -330,7 +349,7 @@ make test-env-all
 make test-e2e-regression FINDING=F25
 ```
 
-Use the creation target for a new lab and the documented redeploy workflow for an existing lab. F25 currently uses the known-failure guard. Once promoted, run it through the normal E2E suite. Add new cases to the appropriate host or guarded lab suites during implementation. Do not assume the proposed F numbers are executable today.
+Use the creation target for a new lab and the documented redeploy workflow for an existing lab. F25 currently uses the known-failure guard. Once promoted, run it through the normal E2E suite. F26 needs an explicit opt-in and F27 extends existing persistence tests. Follow the [lab sequence](linux-validation-handoff-p0-01-to-03.md#4-run-the-hardware-checks-in-order) for selection and manual fault cases.
 
 ### Evidence bundle for each work package
 
@@ -352,6 +371,8 @@ Retain sanitized evidence outside disposable VMs. Omit credentials, kubeconfigs 
 4. Re-run the complete host and guarded hardware suites on the candidate revision. Review documentation against observed behavior and retain signed-off results for every open safety item.
 
 ### Closure checklist
+
+These boxes record final acceptance. Leave them open until reviewers have the required evidence from the candidate revision, including the applicable hardware runs.
 
 - [ ] F29 and F42 prove device eligibility and host visibility before mutation.
 - [ ] F27 proves that recovery preserves established identity or refuses safely.
