@@ -43,14 +43,14 @@ sidecars or Kubernetes garbage collection.
 
 ## P0 storage safety coverage
 
-The 17 December 2026 development checkout has host coverage through P0-08.
+The 17 December 2026 development checkout has host coverage through P0-09.
 The following commands reproduce the focused selection without a cluster.
 Run `make test` first to install the pinned envtest assets.
 
 ```bash
 KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)"
 export KUBEBUILDER_ASSETS
-go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|34|37|42)' ./internal/agent/... ./internal/controller ./internal/csi
+go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|34|35|37|42)' ./internal/agent/... ./internal/controller ./internal/csi
 go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F26 || F27 || F29 || F32 || F33 || F34 || F37'
 ```
 
@@ -69,6 +69,7 @@ gate open.
 | [P0-06 · F32](/local-testing/#p0-06-claim-drain-checks) | Claim-first drain, lost replies and finalizer order across namespaces | Active writer, actual revocation, namespace deletion and agent outage |
 | [P0-07 · F33](/local-testing/#p0-07-cold-spdk-cleanup-checks) | Cold restart, store verification, partial cleanup and retained capacity | Last-volume deletion, independent reload, sibling checksum, F5 and F17 |
 | [P0-08 · F34, F37](/local-testing/#p0-08-backend-and-capacity-checks) | Concurrent backend and capacity decisions, lost replies, UID changes, migration and preflight checks | Manager processes during handoff, actual driver calls and verified cleanup |
+| [P0-09 · F35](/local-testing/#p0-09-staging-mount-checks) | Mount identity and rollback, cancellation, concurrent RPCs and a separate private tmpfs test | Kubelet propagation, host sentinel, Pod mounts and remount after CSI restart |
 
 ## Reproducing a known finding
 
@@ -142,8 +143,8 @@ for the expanded failure cases and pending reruns on the candidate build.
 | F7 (resolved) | Capacity-range validation, negative legacy objects, upward rounding for kernel/SPDK, and persisted actual allocation | CSI, plugin, envtest, CRD contract + E2E admission/SPDK |
 | F8 (resolved) | Command/udev failures, cancellation, insufficient space, and incorrect partition boundaries fail creation | Plugin unit |
 | F9 (resolved) | CreateVolume retries compare a persisted fingerprint of capacity bounds, manager, filesystem, capability, and options | CSI unit + generated CRD schema |
-| F10 (resolved) | Unsupported capabilities and mount flags are rejected; read-only publish uses bind-remount semantics | CSI controller/node unit |
-| F11 (resolved) | Validation precedes connection and failed staging disconnects the target | CSI node failure-injection unit |
+| F10 (resolved) | Unsupported capabilities and mount flags are rejected. Read-only access is set before attachment. | CSI controller/node unit |
+| F11 (resolved) | Validation precedes connection. Rollback preserves existing connections and sibling mounts. | CSI node failure-injection unit |
 | F12 (resolved) | Existing stage/publish mounts must match the expected source | CSI node unit |
 | F13 (resolved) | Missing hardware requeues and active claims follow device movement | Envtest |
 | F14 (resolved) | Deleting an old claim cannot release a replacement claim's device | Envtest |

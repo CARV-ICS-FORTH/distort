@@ -4,18 +4,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
 type mountRecord struct {
-	majorMinor string
-	root       string
-	target     string
-	filesystem string
-	source     string
-	options    map[string]struct{}
+	id            uint64
+	superReadOnly bool
+	majorMinor    string
+	root          string
+	target        string
+	filesystem    string
+	source        string
+	options       map[string]struct{}
 }
 
 var (
@@ -53,13 +56,19 @@ func parseMountInfo(data []byte) ([]mountRecord, error) {
 		if len(fields) < 10 || separator < 6 || separator+3 >= len(fields) {
 			return nil, fmt.Errorf("invalid mountinfo row %q", line)
 		}
-		options := make(map[string]struct{})
-		for _, optionList := range []string{fields[5], fields[separator+3]} {
-			for option := range strings.SplitSeq(optionList, ",") {
-				options[option] = struct{}{}
-			}
+		id, err := strconv.ParseUint(fields[0], 10, 64)
+		if err != nil || id == 0 {
+			return nil, fmt.Errorf("invalid mount ID %q", fields[0])
 		}
+		// The per-mount flags and the superblock flags can legitimately
+		// differ for a read-only bind of a writable filesystem.
+		options := make(map[string]struct{})
+		for option := range strings.SplitSeq(fields[5], ",") {
+			options[option] = struct{}{}
+		}
+		superReadOnly := strings.Contains(","+fields[separator+3]+",", ",ro,")
 		records = append(records, mountRecord{
+			id: id, superReadOnly: superReadOnly,
 			majorMinor: fields[2],
 			root:       filepath.Clean(unescapeMountInfoField(fields[3])),
 			target:     filepath.Clean(unescapeMountInfoField(fields[4])),
@@ -71,22 +80,37 @@ func parseMountInfo(data []byte) ([]mountRecord, error) {
 	return records, nil
 }
 
-func mountAt(target string) (*mountRecord, error) {
+func mountTable() ([]mountRecord, error) {
 	data, err := readMountInfo()
 	if err != nil {
 		return nil, fmt.Errorf("read mountinfo: %w", err)
 	}
 	records, err := parseMountInfo(data)
+	if err == nil && len(records) == 0 {
+		return nil, fmt.Errorf("empty mountinfo")
+	}
+	return records, err
+}
+
+func recordAt(records []mountRecord, target string) (*mountRecord, error) {
+	var found *mountRecord
+	for i := range records {
+		if records[i].target == target {
+			if found != nil {
+				return nil, fmt.Errorf("ambiguous stacked mounts at %s", target)
+			}
+			found = &records[i]
+		}
+	}
+	return found, nil
+}
+
+func mountAt(target string) (*mountRecord, error) {
+	records, err := mountTable()
 	if err != nil {
 		return nil, err
 	}
-	target = filepath.Clean(target)
-	for index := len(records) - 1; index >= 0; index-- {
-		if records[index].target == target {
-			return &records[index], nil
-		}
-	}
-	return nil, nil
+	return recordAt(records, filepath.Clean(target))
 }
 
 func optionEnabled(record *mountRecord, option string) bool {
@@ -103,37 +127,43 @@ func verifyStagingMount(source, target, filesystem string) (bool, error) {
 	if err != nil {
 		return true, fmt.Errorf("inspect expected block device %s: %w", source, err)
 	}
-	if record.majorMinor != expectedDevice {
-		return true, fmt.Errorf("target %s is mounted from device %s (%s), expected %s (%s)",
-			target, record.source, record.majorMinor, source, expectedDevice)
-	}
-	if normalizeFilesystem(record.filesystem) != filesystem {
-		return true, fmt.Errorf("target %s uses filesystem %s, expected %s", target, record.filesystem, filesystem)
-	}
-	if optionEnabled(record, "ro") {
-		return true, fmt.Errorf("staging target %s is read-only", target)
-	}
-	return true, nil
+	return true, checkStage(record, expectedDevice, filesystem)
 }
 
-func verifyPublishedMount(source, target string, readOnly bool) (bool, error) {
-	record, err := mountAt(target)
-	if err != nil || record == nil {
-		return record != nil, err
+func checkStage(record *mountRecord, expectedDevice, filesystem string) error {
+	if record == nil {
+		return fmt.Errorf("staging path is not a mount point")
 	}
+	if record.majorMinor != expectedDevice || record.root != "/" {
+		return fmt.Errorf("staging mount %s has device %s and root %s, expected %s at /", record.target, record.majorMinor, record.root, expectedDevice)
+	}
+	if record.filesystem != filesystem {
+		return fmt.Errorf("target %s uses filesystem %s, expected %s", record.target, record.filesystem, filesystem)
+	}
+	if !optionEnabled(record, "rw") || optionEnabled(record, "ro") || record.superReadOnly {
+		return fmt.Errorf("staging target %s is read-only or lacks rw", record.target)
+	}
+	return nil
+}
+
+func verifyPublishedMount(stage, record *mountRecord, readOnly bool) error {
+	if record == nil || record.id == stage.id || record.majorMinor != stage.majorMinor || record.root != stage.root || record.filesystem != stage.filesystem {
+		return fmt.Errorf("published mount does not match staging device, root and filesystem")
+	}
+	source, target := stage.target, record.target
 	sourceInfo, err := statMountPath(source)
 	if err != nil {
-		return true, fmt.Errorf("inspect bind source %s: %w", source, err)
+		return fmt.Errorf("inspect bind source %s: %w", source, err)
 	}
 	targetInfo, err := statMountPath(target)
 	if err != nil {
-		return true, fmt.Errorf("inspect bind target %s: %w", target, err)
+		return fmt.Errorf("inspect bind target %s: %w", target, err)
 	}
 	if !sameMountFile(sourceInfo, targetInfo) {
-		return true, fmt.Errorf("target %s is not a bind mount of %s (mount root %s, source %s)", target, source, record.root, record.source)
+		return fmt.Errorf("target %s is not a bind mount of %s (mount root %s, source %s)", target, source, record.root, record.source)
 	}
-	if readOnly != optionEnabled(record, "ro") {
-		return true, fmt.Errorf("target %s read-only state does not match requested readOnly=%t", target, readOnly)
+	if readOnly != optionEnabled(record, "ro") || readOnly == optionEnabled(record, "rw") || (!readOnly && record.superReadOnly) {
+		return fmt.Errorf("target %s read-only state does not match requested readOnly=%t", target, readOnly)
 	}
-	return true, nil
+	return nil
 }

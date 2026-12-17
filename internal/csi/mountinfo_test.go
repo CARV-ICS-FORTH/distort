@@ -60,19 +60,23 @@ func TestPublishedMountVerificationChecksBindSourceAndReadOnlyState(t *testing.T
 	if err := os.Mkdir(target, 0755); err != nil {
 		t.Fatal(err)
 	}
-	installMountInfoTestState(t, mountInfoTestRow("259:7", "/stage", target, "ext4", "/dev/nvme1n1", "ro"))
+	installMountInfoTestState(t, mountInfoTestRow("259:7", "/", target, "ext4", "/dev/nvme1n1", "ro"))
 	sameMountFile = func(os.FileInfo, os.FileInfo) bool { return true }
-	mounted, err := verifyPublishedMount(source, target, true)
-	if err != nil || !mounted {
-		t.Fatalf("correct read-only bind rejected: mounted=%t err=%v", mounted, err)
+	stage := &mountRecord{id: 41, majorMinor: "259:7", root: "/", filesystem: "ext4", target: source}
+	record, err := mountAt(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyPublishedMount(stage, record, true); err != nil {
+		t.Fatalf("correct read-only bind rejected: %v", err)
 	}
 
 	sameMountFile = func(os.FileInfo, os.FileInfo) bool { return false }
-	if _, err := verifyPublishedMount(source, target, true); err == nil || !strings.Contains(err.Error(), "not a bind mount") {
+	if err := verifyPublishedMount(stage, record, true); err == nil || !strings.Contains(err.Error(), "not a bind mount") {
 		t.Fatalf("wrong bind source error = %v", err)
 	}
 	sameMountFile = func(os.FileInfo, os.FileInfo) bool { return true }
-	if _, err := verifyPublishedMount(source, target, false); err == nil || !strings.Contains(err.Error(), "read-only state") {
+	if err := verifyPublishedMount(stage, record, false); err == nil || !strings.Contains(err.Error(), "read-only state") {
 		t.Fatalf("wrong publish flags error = %v", err)
 	}
 }
@@ -84,5 +88,17 @@ func TestMountInfoParserHandlesEscapedPaths(t *testing.T) {
 	}
 	if records[0].root != "/dir one" || records[0].target != "/target one" {
 		t.Fatalf("escaped paths were not decoded: %#v", records[0])
+	}
+}
+
+func TestF35StageRejectsSubtreeAndReadOnlySuperblock(t *testing.T) {
+	const target = "/stage"
+	installMountInfoTestState(t, mountInfoTestRow("259:7", "/subdir", target, xfsFilesystem, "/dev/nvme2n1", "rw"))
+	if _, err := verifyStagingMount("/dev/nvme2n1", target, xfsFilesystem); err == nil {
+		t.Fatal("accepted a bind of a subdirectory")
+	}
+	readMountInfo = func() ([]byte, error) { return []byte("41 1 259:7 / /stage rw - ext4 /dev/nvme2n1 ro\n"), nil }
+	if _, err := verifyStagingMount("/dev/nvme2n1", target, "ext4"); err == nil {
+		t.Fatal("accepted a read-only superblock")
 	}
 }

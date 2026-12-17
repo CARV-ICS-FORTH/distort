@@ -561,6 +561,50 @@ a reservation during preflight and require zero setup calls.
 
 These are manual hardware checks. The F34 and F37 labels select host specs.
 
+## P0-09 staging mount checks
+
+Run the CSI regressions for F35 and the earlier capability, rollback and
+mount checks (F10–F12) without a cluster.
+
+```bash
+go test -count=1 -race -v -run '^Test(F35|Node|Staging|Published|MountInfo|ExistingMount|F28Stage|NVMeConnect|IsMountPoint)' ./internal/csi
+```
+
+The fixtures exercise namespace lookup, mount replacement, conflicting
+node operations, cancellation and restarts. A missing or mismatched
+stage must return `FailedPrecondition` before any bind is attempted.
+
+### Private Linux mount test
+
+Run this separate test as an unprivileged user on a Linux host that
+allows private user and mount namespaces. It uses `unshare` and tmpfs.
+The normal suite does not enable the `mounttest` build tag.
+
+```bash
+go test -count=1 -tags=mounttest -exec 'unshare --user --map-root-user --mount --propagation private' -v ./internal/csi -run '^TestF35PrivateMountNamespace$'
+```
+
+The test substitutes the NVMe lookup and exercises the Linux mount
+operations directly. Check that writable binds accept writes, read-only
+binds return `EROFS`, retries reuse the existing target, and rollback
+preserves a replacement filesystem. Removing the stage after cloning
+must leave the underlying sentinel unchanged. If namespaces are blocked,
+record the limitation and keep the isolation flags in place.
+
+### Disposable lab checks for F35
+
+1. In the guarded lab, use a disposable volume and save a file checksum.
+   Capture the handle, NQN, namespace, device number and mount IDs from
+   the host and CSI node plugin. Keep a second consumer mount for comparison.
+2. With the test workload stopped, remove only its staging mount while
+   retaining the directory. Place a sentinel in the exposed directory.
+   Request publication to a new target and require `FailedPrecondition`.
+   Inspect host and Pod mount tables. No bind or new host file may appear.
+3. Restage and verify the checksum and sentinel separately. Repeat writable
+   and read-only publication across a CSI node restart. Confirm the sibling
+   remains usable and that unstage waits for the last bind to be removed.
+   Repeat for ext4 and XFS on both SPDK and kernel targets.
+
 ## Manual end-to-end test
 
 This exercise claims a discovered device, dynamically provisions a volume, writes data, recreates the consumer Pod, and verifies persistence. It uses the kernel target backend; replace `kernel` with `spdk` only after resetting the lab because a physical controller cannot safely switch backends while allocations exist.
@@ -776,7 +820,7 @@ Keep destructive media, VFIO, SPDK, and NVMe-oF assertions in the isolated Vagra
 
 ## Validation history
 
-On 17 December 2026, the Linux host checks through P0-08 passed, including
+On 17 December 2026, the Linux host checks through P0-09 passed, including
 the focused controller and CSI envtest cases. The new hardware scenarios
 remain open. The older lab runs below and in the [test history](/testing/#historical-lab-results)
 predate the remediation work.

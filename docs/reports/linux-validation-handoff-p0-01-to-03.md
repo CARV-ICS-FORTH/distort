@@ -1,14 +1,30 @@
-# Linux validation handoff for P0-01 through P0-08
+# Linux validation handoff for P0-01 through P0-09
 
-**17 December 2026.** The local `dev` branch contains P0-01 through P0-07. The P0-08 source, tests and both generated CRDs are in the working tree. Checking out `1b2fc7c` alone omits reservations. See the [implementation and evidence table](p0-remediation-plan.md#implementation-and-evidence) for the commit sequence and remaining gates.
+**17 December 2026.** The local `dev` branch contains P0-01 through P0-08. P0-09 is in the working tree. Checking out `02749b6` alone omits the CSI mount changes. See the [implementation and evidence table](p0-remediation-plan.md#implementation-and-evidence) for the commit sequence and remaining gates.
 
-- **Next development task** is [P0-09](p0-remediation-plan.md#p0-09-staging-mount-integrity). Start with F35 on the CSI node path.
+- **Next development task** is [P0-10](p0-remediation-plan.md#p0-10-single-writer-takeover). Start with F36 locally. Keep F25 in the guarded lab.
 - **Host-only validation** starts at [section 2](#2-run-native-checks-on-amd64-linux). It requires no cluster. The focused race run passed, including the F30/F31 API subtest. The P0-08 race run passed all 13 selected controller specs.
-- **Hardware sign-off** remains open for all eight packages. Sections 3–5 require the guarded disposable lab. Use a clean candidate containing P0-08 and record the actual commit and image ID. Check the target CPU compatibility issue under P0-04 first.
+- **Hardware sign-off** remains open for all nine packages. Sections 3–5 require the guarded disposable lab. Use a clean candidate containing P0-09 and record the actual commit and image ID. Check the target CPU compatibility issue under P0-04 first.
 
 ## Local validation record
 
-### P0-08 working tree
+### P0-09 working tree
+
+The baseline F35 test recorded one bind attempt and `OK` for an ordinary
+directory. After the fix it recorded zero attempts and `FailedPrecondition`.
+The race run also covered competing operations, cancellation, lost mounts,
+replaced targets, restart retries and protection of sibling consumers.
+
+The separate [private mount test](../content/local-testing.md#p0-09-staging-mount-checks)
+used an unprivileged user namespace and tmpfs. Writable and read-only
+publishes and retries passed. Writes to the read-only clone returned
+`EROFS`. An interrupted publish removed only its own bind. The replacement
+filesystem and the host sentinel survived. The kernel reused a mount ID
+across sequential binds, so rollback retains the exact clone descriptor.
+The test simulated device discovery. Kubelet propagation, NVMe/RDMA,
+ext4 and XFS persistence and CSI restart under load remain lab checks.
+
+### P0-08 at `02749b6`
 
 Two envtest clients paused after reading an empty 1 GiB device. The original
 scheduler admitted both requests in all three cases. With the new scheduler
@@ -173,8 +189,8 @@ umask 077
 unset KUBECONFIG LOCAL_KUBECONFIG KUBECTL VAGRANT_NODES TEST_ENV_SKIP_IMAGE_BUILD
 unset DISTORT_RUN_KNOWN_FAILURES DISTORT_FINDING DISTORT_F26 DISTORT_F27 E2E_ARGS
 git status --short
-test -f internal/controller/reservations.go
-test -f internal/placementauth/reservation.go
+test -f internal/csi/publish.go
+test -f internal/csi/bind_linux.go
 RUN_DIR=$(mktemp -d "$HOME/distort-linux-XXXXXXXX")
 echo "$RUN_DIR"
 run_logged() {
@@ -187,11 +203,19 @@ git status --short > "$RUN_DIR/checkout.txt"
 run_logged host make test-ci
 KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)"
 export KUBEBUILDER_ASSETS
-run_logged focused go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|34|37|42)' ./internal/agent/... ./internal/controller ./internal/csi
+run_logged focused go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|34|35|37|42)' ./internal/agent/... ./internal/controller ./internal/csi
 run_logged api go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F26 || F27 || F29 || F32 || F33 || F34 || F37'
 grep -F -- '--- PASS: TestF30F31ConditionalDelete/envtest ' "$RUN_DIR/focused.log"
 grep -E 'Ran [1-9][0-9]* of [0-9]+ Specs' "$RUN_DIR/api.log"
 git diff --check
+```
+
+On Linux hosts that permit private user and mount namespaces, also run
+the following as a regular user. Record a blocked namespace setup separately.
+Do not run the test in the host mount namespace.
+
+```bash
+run_logged mounts go test -count=1 -tags=mounttest -exec 'unshare --user --map-root-user --mount --propagation private' -v ./internal/csi -run '^TestF35PrivateMountNamespace$'
 ```
 
 Require native CSI coverage including `TestIsMountPoint` and `TestNVMeConnectHonorsContextCancellation`. Use no macOS overlay or exclusions. F29 must show a single winning claim and rejection of stale release. The API must reject premature publication, phase rollback and changes to verified identities. If the one-second SPDK startup test times out, retain the failure and rerun `go test -count=1 -race ./internal/agent/plugins` alone. Report both outcomes.
@@ -206,7 +230,7 @@ The lab targets overwrite the checkout’s `kubeconfig.yaml`. Use a separate che
 
 ```bash
 test -z "$(git status --porcelain)"
-git ls-files --error-unmatch internal/controller/reservations.go internal/placementauth/reservation.go
+git ls-files --error-unmatch internal/csi/publish.go internal/csi/bind_linux.go internal/csi/bind_linux_test.go
 export LOCAL_KUBECONFIG="$PWD/kubeconfig.yaml"
 export KUBECONFIG="$LOCAL_KUBECONFIG"
 export TEST_ENV_IMAGE_TAG="p0-$(git rev-parse --short=12 HEAD)"
@@ -276,7 +300,7 @@ grep -E 'F26 (verified|minimum SPDK|after remount)' "$RUN_DIR/f26.log"
 
 Require two passing backend specs and eight completed cycles in total. Each backend covers ext4→ext4 and XFS→XFS at 432 MiB, plus ext4→XFS and XFS→ext4 at 352 MiB. Verify overlap using the kernel disk GUID, offsets and lengths or a positive SPDK reuse lower bound on the same thick store. Require every byte of C to read as zero before formatting, no old file after mount, and unchanged B and C hashes after remount. See the [F26 procedure](../content/local-testing.md#p0-03-reuse-isolation-checks).
 
-**D. P0-04 through P0-08.** Use independent fixtures and save the evidence from each run before resetting. The host scenario IDs below also identify manual lab procedures. A Ginkgo label alone will not exercise them.
+**D. P0-04 through P0-09.** Use independent fixtures and save the evidence from each run before resetting. The host scenario IDs below also identify manual lab procedures. A Ginkgo label alone will not exercise them.
 
 | Procedure | Required observation |
 |---|---|
@@ -285,6 +309,7 @@ Require two passing backend specs and eight completed cycles in total. Each back
 | [F32 claim drain](../content/local-testing.md#p0-06-claim-drain-checks) | Trace writer I/O, explicit detach, ACL removal, exact storage deletion and last device release across namespaces. Repeat with an agent outage. |
 | [F33 cold teardown](../content/local-testing.md#p0-07-cold-spdk-cleanup-checks) | Confirm a live binding fingerprint first. Delete the last volume with a stopped target and repeat after agent restart. Independently reload the store, check sibling data and rerun F5 and F17. |
 | [F34 and F37 reservations](../content/local-testing.md#p0-08-backend-and-capacity-checks) | Capture device versions, manager handoff, backend calls and rounded capacity through delayed cleanup. |
+| [F35 staging mount integrity](../content/local-testing.md#p0-09-staging-mount-checks) | Capture both mount tables and RPC results. Confirm no writes to the host directory, then restage, restart CSI and verify checksums. |
 
 ## 5. Separate fault runs and sign-off
 

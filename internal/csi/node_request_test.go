@@ -72,10 +72,7 @@ func TestNodeOperationsRejectUnsafePathsBeforeSideEffects(t *testing.T) {
 		t.Run(invalid.name, func(t *testing.T) {
 			operations := 0
 			server := &NodeServer{
-				publishMount: func(context.Context, string, string, bool) error {
-					operations++
-					return nil
-				},
+				cloneMount: func(*mountRecord) (bindTree, error) { operations++; return nil, errors.New("unexpected clone") },
 				unstageMount: func(context.Context, string) error {
 					operations++
 					return nil
@@ -130,47 +127,22 @@ func TestNodeOperationsRejectUnsafePathsBeforeSideEffects(t *testing.T) {
 }
 
 func TestNodeOperationsAcceptCanonicalPaths(t *testing.T) {
-	var publishedSource, publishedTarget, disconnectedNQN string
-	var unmountedTargets []string
-	server := &NodeServer{
-		publishMount: func(_ context.Context, source, target string, _ bool) error {
-			publishedSource, publishedTarget = source, target
-			return nil
-		},
-		unstageMount: func(_ context.Context, target string) error {
-			unmountedTargets = append(unmountedTargets, target)
-			return nil
-		},
-		disconnectRDMA: func(_ context.Context, nqn string) error {
-			disconnectedNQN = nqn
-			return nil
-		},
+	f := newPublishFixture(t)
+	req := f.req
+	_, err := f.server.NodePublishVolume(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
 	}
-	stagingPath := filepath.Join(t.TempDir(), "staging")
-	targetPath := filepath.Join(t.TempDir(), "published")
-	if _, err := server.NodePublishVolume(context.Background(), &csipb.NodePublishVolumeRequest{
-		VolumeId: "volume", StagingTargetPath: stagingPath, TargetPath: targetPath,
-		VolumeCapability: mountCapability(csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER),
-	}); err != nil {
-		t.Fatalf("NodePublishVolume: %v", err)
+	_, err = f.server.NodeUnpublishVolume(t.Context(), &csipb.NodeUnpublishVolumeRequest{VolumeId: req.VolumeId, TargetPath: req.TargetPath})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := server.NodeUnpublishVolume(context.Background(), &csipb.NodeUnpublishVolumeRequest{
-		VolumeId: "volume", TargetPath: targetPath,
-	}); err != nil {
-		t.Fatalf("NodeUnpublishVolume: %v", err)
+	_, err = f.server.NodeUnstageVolume(t.Context(), &csipb.NodeUnstageVolumeRequest{VolumeId: req.VolumeId, StagingTargetPath: req.StagingTargetPath})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := server.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{
-		VolumeId: "volume", StagingTargetPath: stagingPath,
-	}); err != nil {
-		t.Fatalf("NodeUnstageVolume: %v", err)
-	}
-	if publishedSource != stagingPath || publishedTarget != targetPath || len(unmountedTargets) != 2 ||
-		unmountedTargets[0] != targetPath || unmountedTargets[1] != stagingPath {
-		t.Fatalf("unexpected validated paths: publish=%q->%q unmounted=%q",
-			publishedSource, publishedTarget, unmountedTargets)
-	}
-	if disconnectedNQN != volumeidentity.NQN("volume") {
-		t.Fatalf("disconnected NQN = %q", disconnectedNQN)
+	if f.clones != 1 || f.attaches != 1 || f.disconnects != 1 || len(f.unmounts) != 2 || f.unmounts[0] != req.TargetPath || f.unmounts[1] != req.StagingTargetPath {
+		t.Fatalf("unexpected lifecycle: %+v", f)
 	}
 }
 
@@ -281,48 +253,14 @@ func TestNodePublishRejectsMissingFieldsAndHonorsReadOnly(t *testing.T) {
 }
 
 func TestNodePublishUsesAReadOnlyBindMount(t *testing.T) {
-	fakeBin := t.TempDir()
-	logPath := filepath.Join(t.TempDir(), "mount-arguments")
-	script := "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$MOUNT_LOG\"\n"
-	if err := os.WriteFile(filepath.Join(fakeBin, "mount"), []byte(script), 0755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("MOUNT_LOG", logPath)
-	oldReadMountInfo := readMountInfo
-	oldStatMountPath := statMountPath
-	oldSameMountFile := sameMountFile
-	readMountInfo = func() ([]byte, error) {
-		if arguments, err := os.ReadFile(logPath); err == nil && strings.Contains(string(arguments), "remount,bind,ro") {
-			return []byte("1 0 0:1 / " + filepath.Join(filepath.Dir(logPath), "target-placeholder") + " ro - none bind ro\n"), nil
-		}
-		return nil, nil
-	}
-	sameMountFile = func(os.FileInfo, os.FileInfo) bool { return true }
-	t.Cleanup(func() {
-		readMountInfo = oldReadMountInfo
-		statMountPath = oldStatMountPath
-		sameMountFile = oldSameMountFile
-	})
-
-	server := &NodeServer{}
-	targetPath := filepath.Join(filepath.Dir(logPath), "target-placeholder")
-	_, err := server.NodePublishVolume(context.Background(), &csipb.NodePublishVolumeRequest{
-		VolumeId:          "read-only-volume",
-		StagingTargetPath: t.TempDir(),
-		TargetPath:        targetPath,
-		Readonly:          true,
-		VolumeCapability:  mountCapability(csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER),
-	})
-	if err != nil {
-		t.Fatalf("NodePublishVolume returned error: %v", err)
-	}
-	arguments, err := os.ReadFile(logPath)
+	f := newPublishFixture(t)
+	f.req.Readonly = true
+	_, err := f.server.NodePublishVolume(t.Context(), f.req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(arguments), "--bind") || !strings.Contains(string(arguments), "remount,bind,ro") {
-		t.Fatalf("read-only request did not bind then remount read-only:\n%s", arguments)
+	if !f.readOnly || f.attaches != 1 || f.closed != 1 {
+		t.Fatalf("expected a single read-only bind, got %+v", f)
 	}
 }
 
@@ -365,6 +303,9 @@ func TestNodeStageRollsBackMountConnectionAndCreatedDirectory(t *testing.T) {
 	if err := os.WriteFile(devicePath, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+	installMountInfoTestState(t, "")
+	staged := ""
+	readMountInfo = func() ([]byte, error) { return []byte("1 0 8:1 / / rw - ext4 /dev/root rw\n" + staged), nil }
 	disconnects := 0
 	unmounts := 0
 	server := &NodeServer{
@@ -378,9 +319,12 @@ func TestNodeStageRollsBackMountConnectionAndCreatedDirectory(t *testing.T) {
 		},
 		getDeviceByNQN: func(context.Context, string) (string, error) { return devicePath, nil },
 		stageMount: func(context.Context, string, string, string) (bool, error) {
+			staged = mountInfoTestRow("259:7", "/", stagingPath, "ext4", devicePath, "rw")
 			return true, errors.New("simulated failure after mount")
 		},
+		getMountID: func(string) (uint64, error) { return 42, nil },
 		unstageMount: func(context.Context, string) error {
+			staged = ""
 			unmounts++
 			return nil
 		},
@@ -401,6 +345,8 @@ func TestNodeStageRollsBackMountConnectionAndCreatedDirectory(t *testing.T) {
 
 func TestNodeStageCancellationDuringUdevWaitUsesIndependentRollbackContext(t *testing.T) {
 	disconnects := 0
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	server := &NodeServer{
 		nodeID: "distort-worker-1",
 		connectRDMA: func(context.Context, string, string, string, string) (bool, error) {
@@ -413,13 +359,11 @@ func TestNodeStageCancellationDuringUdevWaitUsesIndependentRollbackContext(t *te
 			disconnects++
 			return nil
 		},
-		getDeviceByNQN:         func(context.Context, string) (string, error) { return "/dev/missing-test-device", nil },
+		getDeviceByNQN:         func(context.Context, string) (string, error) { cancel(); return "/dev/missing-test-device", nil },
 		devicePollInterval:     10 * time.Millisecond,
 		deviceDiscoveryTimeout: time.Second,
 	}
 	request := validNodeStageRequest(t, server.nodeID)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
 	_, err := server.NodeStageVolume(ctx, request)
 	requireCode(t, err, codes.Canceled)
 	if disconnects != 1 {
@@ -456,18 +400,26 @@ func TestExistingMountMustMatchExpectedSource(t *testing.T) {
 	if _, err := formatAndMount(context.Background(), "/dev/definitely-not-root", "/", "ext4"); err == nil {
 		t.Fatal("formatAndMount accepted an existing mount with the wrong source")
 	}
-	if err := bindMount("/definitely-not-root", "/"); err == nil {
-		t.Fatal("bindMount accepted an existing bind target with the wrong source")
+	f := newPublishFixture(t)
+	f.bind = f.row(44, "259:8", "/", f.req.TargetPath, "ext4", "rw")
+	_, err := f.server.NodePublishVolume(t.Context(), f.req)
+	requireCode(t, err, codes.FailedPrecondition)
+	if f.clones != 0 || len(f.unmounts) != 0 {
+		t.Fatal("existing foreign target was modified")
 	}
 }
 
 func validNodeStageRequest(t *testing.T, nodeID string) *csipb.NodeStageVolumeRequest {
 	t.Helper()
+	id, err := volumeidentity.New("default", "example", "uid-a")
+	if err != nil {
+		t.Fatal(err)
+	}
 	return &csipb.NodeStageVolumeRequest{
-		VolumeId:          "volume",
+		VolumeId:          id.VolumeHandle,
 		StagingTargetPath: t.TempDir(),
 		VolumeContext: map[string]string{
-			"nqn": "nqn.2026-01.io.distort:test", "portalIP": "192.0.2.10", "portalPort": "4420",
+			"nqn": volumeidentity.NQN(id.ExternalID), "portalIP": "192.0.2.10", "portalPort": "4420",
 		},
 		PublishContext: map[string]string{
 			publishContextNodeID:       nodeID,
@@ -480,4 +432,61 @@ func validNodeStageRequest(t *testing.T, nodeID string) *csipb.NodeStageVolumeRe
 
 func statusCode(err error) codes.Code {
 	return status.Code(err)
+}
+
+func f35PublishRequest(t *testing.T) *csipb.NodePublishVolumeRequest {
+	t.Helper()
+	id, err := volumeidentity.New("default", "example", "uid-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &csipb.NodePublishVolumeRequest{
+		VolumeId: id.VolumeHandle, VolumeContext: map[string]string{"nqn": volumeidentity.NQN(id.ExternalID)},
+		StagingTargetPath: t.TempDir(), TargetPath: filepath.Join(t.TempDir(), "target"),
+		VolumeCapability: mountCapability(csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER),
+	}
+}
+
+func TestF35MissingMountNeverBindsHostDirectory(t *testing.T) {
+	req := f35PublishRequest(t)
+	installMountInfoTestState(t, mountInfoTestRow("8:1", "/", "/", "ext4", "/dev/root", "rw"))
+	calls := 0
+	server := &NodeServer{
+		getDeviceByNQN: func(context.Context, string) (string, error) { return "/dev/nvme2n1", nil },
+		cloneMount:     func(*mountRecord) (bindTree, error) { calls++; return nil, errors.New("unexpected clone") },
+	}
+	_, err := server.NodePublishVolume(t.Context(), req)
+	if calls != 0 || status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("ordinary staging directory: bind calls=%d, status=%s, want zero calls and FailedPrecondition", calls, status.Code(err))
+	}
+}
+
+func TestF35StageRejectsWrongSubsystemBeforeConnect(t *testing.T) {
+	server := &NodeServer{nodeID: "node-a", connectRDMA: func(context.Context, string, string, string, string) (bool, error) {
+		t.Fatal("wrong subsystem reached connect")
+		return false, nil
+	}}
+	req := validNodeStageRequest(t, server.nodeID)
+	req.VolumeContext["nqn"] = volumeidentity.NQN("another")
+	_, err := server.NodeStageVolume(t.Context(), req)
+	requireCode(t, err, codes.FailedPrecondition)
+}
+
+func TestF35StageRollbackPreservesAnotherConsumer(t *testing.T) {
+	f := newPublishFixture(t)
+	stage := validatedNodeStageRequest{nqn: f.req.VolumeContext["nqn"], stagingTargetPath: f.req.StagingTargetPath, filesystem: "ext4"}
+	f.other = f.row(45, "259:7", "/", "/sibling", "ext4", "rw")
+	if err := f.server.rollbackStage(t.Context(), stage, "/dev/nvme2n1", true, true); err == nil {
+		t.Fatal("missed sibling bind")
+	}
+	if len(f.unmounts) != 1 || f.unmounts[0] != stage.stagingTargetPath || f.disconnects != 0 {
+		t.Fatal("unexpected cleanup of sibling")
+	}
+	f.stage = f.row(47, "259:8", "/", stage.stagingTargetPath, "ext4", "rw")
+	if err := f.server.rollbackStage(t.Context(), stage, "/dev/nvme2n1", true, true); err == nil {
+		t.Fatal("missed replacement stage")
+	}
+	if len(f.unmounts) != 1 || f.disconnects != 0 {
+		t.Fatal("modified replacement mount")
+	}
 }

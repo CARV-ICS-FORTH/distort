@@ -17,7 +17,6 @@ import (
 	"k8s.io/klog/v2"
 
 	"distort/internal/rdmahealth"
-	"distort/internal/volumeidentity"
 )
 
 type NodeServer struct {
@@ -30,7 +29,9 @@ type NodeServer struct {
 	mkdirAll               func(string, os.FileMode) error
 	removePath             func(string) error
 	stageMount             func(context.Context, string, string, string) (bool, error)
-	publishMount           func(context.Context, string, string, bool) error
+	ops                    nodeOperations
+	cloneMount             func(*mountRecord) (bindTree, error)
+	getMountID             func(string) (uint64, error)
 	unstageMount           func(context.Context, string) error
 	devicePollInterval     time.Duration
 	deviceDiscoveryTimeout time.Duration
@@ -87,6 +88,13 @@ func (ns *NodeServer) validateNodeStageRequest(req *csi.NodeStageVolumeRequest) 
 	portalPort := strings.TrimSpace(volumeContext["portalPort"])
 	if nqn == "" {
 		return validatedNodeStageRequest{}, status.Error(codes.InvalidArgument, "Volume context NQN must be provided")
+	}
+	expected, err := volumeNQN(req.GetVolumeId())
+	if err != nil {
+		return validatedNodeStageRequest{}, err
+	}
+	if nqn != expected {
+		return validatedNodeStageRequest{}, status.Error(codes.FailedPrecondition, "Staging NQN does not match the volume handle")
 	}
 	if _, err := rdmahealth.ParseUsableIP(portalIP); err != nil {
 		return validatedNodeStageRequest{}, status.Errorf(codes.InvalidArgument, "Volume context portalIP %q is not a usable remote IP", portalIP)
@@ -180,13 +188,6 @@ func (ns *NodeServer) unmount(ctx context.Context, target string) error {
 	return unmount(ctx, target)
 }
 
-func (ns *NodeServer) mountPublished(ctx context.Context, source, target string, readonly bool) error {
-	if ns.publishMount != nil {
-		return ns.publishMount(ctx, source, target, readonly)
-	}
-	return publishBindMount(ctx, source, target, readonly)
-}
-
 func (ns *NodeServer) waitForDevice(ctx context.Context, nqn string) (string, error) {
 	pollInterval := ns.devicePollInterval
 	if pollInterval <= 0 {
@@ -244,6 +245,11 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		return nil, err
 	}
 
+	release, err := ns.ops.acquire(ctx, stage.nqn, stage.stagingTargetPath)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	klog.InfoS("Connecting to NVMe-oF target for staging", "nqn", stage.nqn, "portalIP", stage.portalIP, "portalPort", stage.portalPort)
 
 	createdDirectory := false
@@ -258,37 +264,26 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 	}
 
 	createdConnection, err := ns.connect(ctx, stage.nqn, stage.portalIP, stage.portalPort, stage.hostNQN)
-	if err != nil {
-		if createdConnection {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			_ = ns.disconnect(cleanupCtx, stage.nqn)
-			cancel()
-		}
-		if createdDirectory {
-			_ = ns.remove(stage.stagingTargetPath)
-		}
-		return nil, nodeOperationError(ctx, "Failed to connect to NVMe-oF target", err)
-	}
-	mountedByCall := false
-	succeeded := false
+	var devPath string
+	mountedByCall, succeeded := false, false
 	defer func() {
 		if succeeded {
 			return
 		}
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		if mountedByCall {
-			_ = ns.unmount(cleanupCtx, stage.stagingTargetPath)
-		}
-		if createdConnection {
-			_ = ns.disconnect(cleanupCtx, stage.nqn)
+		if rollbackErr := ns.rollbackStage(cleanup, stage, devPath, mountedByCall, createdConnection); rollbackErr != nil {
+			klog.ErrorS(rollbackErr, "Could not safely roll back volume staging", "volumeID", stage.volumeID)
 		}
 		if createdDirectory {
 			_ = ns.remove(stage.stagingTargetPath)
 		}
 	}()
+	if err != nil {
+		return nil, nodeOperationError(ctx, "Failed to connect to NVMe-oF target", err)
+	}
 
-	devPath, err := ns.waitForDevice(ctx, stage.nqn)
+	devPath, err = ns.waitForDevice(ctx, stage.nqn)
 	if err != nil {
 		return nil, nodeOperationError(ctx, fmt.Sprintf("Failed to locate block device for NQN %s", stage.nqn), err)
 	}
@@ -310,44 +305,16 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 }
 
 func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
-	started := time.Now()
-	volID := req.GetVolumeId()
-	if volID == "" {
+	if req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "Volume ID must be provided")
 	}
-
-	stagingTargetPath, err := validateNodePath("Staging target path", req.GetStagingTargetPath())
+	path, err := validateNodePath("Staging target path", req.GetStagingTargetPath())
 	if err != nil {
 		return nil, err
 	}
-
-	klog.InfoS("Unstaging volume", "volumeID", volID, "targetPath", stagingTargetPath)
-
-	// 1. Unmount the staging path
-	unmountStarted := time.Now()
-	if err := ns.unmount(ctx, stagingTargetPath); err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to unmount staging path: %v", err)
+	if err := ns.cleanupMount(ctx, req.GetVolumeId(), path, true); err != nil {
+		return nil, err
 	}
-	klog.InfoS("Unmounted staging path", "targetPath", stagingTargetPath, "duration", time.Since(unmountStarted))
-
-	// 2. Execute `nvme disconnect -n <NQN>`. New handles carry the immutable
-	// partition UID; retain the legacy fallback for already-published volumes.
-	nqn := volumeidentity.NQN(volID)
-	if reference, err := volumeidentity.ParseVolumeHandle(volID); err == nil {
-		identity, identityErr := volumeidentity.New(reference.Namespace, reference.Name, reference.UID)
-		if identityErr != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "Invalid volume identity: %v", identityErr)
-		}
-		nqn = volumeidentity.NQN(identity.ExternalID)
-	}
-
-	disconnectStarted := time.Now()
-	if err := ns.disconnect(ctx, nqn); err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to disconnect NVMe target: %v", err)
-	}
-	klog.InfoS("Disconnected NVMe target", "nqn", nqn, "duration", time.Since(disconnectStarted))
-	klog.InfoS("Completed volume unstage", "volumeID", volID, "duration", time.Since(started))
-
 	return &csi.NodeUnstageVolumeResponse{}, nil
 }
 
@@ -364,42 +331,43 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	if err != nil {
 		return nil, err
 	}
-	if _, err := validateVolumeCapabilities(req.GetVolumeContext(), []*csi.VolumeCapability{req.GetVolumeCapability()}); err != nil {
+	if source == target || strings.HasPrefix(source, target+"/") || strings.HasPrefix(target, source+"/") {
+		return nil, status.Error(codes.InvalidArgument, "Staging and target paths must be disjoint")
+	}
+	capability, err := validateVolumeCapabilities(req.GetVolumeContext(), []*csi.VolumeCapability{req.GetVolumeCapability()})
+	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "Invalid volume capability: %v", err)
 	}
-
-	klog.InfoS("Publishing volume", "volumeID", volID, "sourcePath", source, "targetPath", target)
-
-	if err := ns.mountPublished(ctx, source, target, req.GetReadonly()); err != nil {
-		var mismatch *mountMismatchError
-		if errors.As(err, &mismatch) {
-			return nil, status.Error(codes.FailedPrecondition, err.Error())
-		}
-		return nil, nodeOperationError(ctx, "Failed to bind mount", err)
+	nqn, err := volumeNQN(volID)
+	if err != nil {
+		return nil, err
 	}
-
-	klog.InfoS("Bind mounted volume", "sourcePath", source, "targetPath", target)
+	if supplied, ok := req.GetVolumeContext()["nqn"]; ok && supplied != nqn {
+		return nil, status.Error(codes.FailedPrecondition, "Publish NQN does not match the volume handle")
+	}
+	release, err := ns.ops.acquire(ctx, nqn, source, target)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if err := ns.publish(ctx, publication{nqn: nqn, source: source, target: target, filesystem: capability.Filesystem, readOnly: req.GetReadonly()}); err != nil {
+		return nil, err
+	}
+	klog.InfoS("Verified published volume", "volumeID", volID, "targetPath", target)
 	return &csi.NodePublishVolumeResponse{}, nil
 }
 
 func (ns *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublishVolumeRequest) (*csi.NodeUnpublishVolumeResponse, error) {
-	started := time.Now()
-	volID := req.GetVolumeId()
-	if volID == "" {
+	if req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "Volume ID must be provided")
 	}
-	target, err := validateNodePath("Target path", req.GetTargetPath())
+	path, err := validateNodePath("Target path", req.GetTargetPath())
 	if err != nil {
 		return nil, err
 	}
-
-	klog.InfoS("Unpublishing volume", "volumeID", volID, "targetPath", target)
-
-	if err := ns.unmount(ctx, target); err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to unmount target path: %v", err)
+	if err := ns.cleanupMount(ctx, req.GetVolumeId(), path, false); err != nil {
+		return nil, err
 	}
-
-	klog.InfoS("Unmounted published volume", "targetPath", target, "duration", time.Since(started))
 	return &csi.NodeUnpublishVolumeResponse{}, nil
 }
 
@@ -450,11 +418,11 @@ func formatAndMount(ctx context.Context, source, target, fsType string) (bool, e
 	}
 	mounted, err = verifyStagingMount(source, target, fsType)
 	if err != nil || !mounted {
-		_ = unmount(ctx, target)
 		if err == nil {
 			err = fmt.Errorf("target is not mounted after mount command succeeded")
 		}
-		return false, &mountMismatchError{message: err.Error()}
+		// The caller rechecks ownership using an independent cleanup context.
+		return true, &mountMismatchError{message: err.Error()}
 	}
 	return true, nil
 }
@@ -526,75 +494,11 @@ func filesystemFormatCommand(source, fsType string) (string, []string, error) {
 	}
 }
 
-func bindMount(source, target string) error {
-	return publishBindMount(context.Background(), source, target, false)
-}
-
-func publishBindMount(ctx context.Context, source, target string, readOnly bool) error {
-	if err := os.MkdirAll(target, 0750); err != nil {
-		return err
-	}
-
-	mounted, err := verifyPublishedMount(source, target, readOnly)
-	if err != nil {
-		return &mountMismatchError{message: err.Error()}
-	}
-	if mounted {
-		klog.InfoS("Target is already bind mounted from expected source", "targetPath", target)
-		return nil
-	}
-	cmd := exec.CommandContext(ctx, "mount", "--bind", source, target)
-	if out, mountErr := cmd.CombinedOutput(); mountErr != nil {
-		if ctx.Err() != nil {
-			return fmt.Errorf("bind mount interrupted: %w", ctx.Err())
-		}
-		return fmt.Errorf("bind mount failed: %v, output: %s", mountErr, string(out))
-	}
-	if readOnly {
-		cmd = exec.CommandContext(ctx, "mount", "-o", "remount,bind,ro", target)
-		if out, remountErr := cmd.CombinedOutput(); remountErr != nil {
-			_ = unmount(ctx, target)
-			if ctx.Err() != nil {
-				return fmt.Errorf("read-only bind remount interrupted: %w", ctx.Err())
-			}
-			return fmt.Errorf("read-only bind remount failed: %v, output: %s", remountErr, string(out))
-		}
-	}
-	mounted, err = verifyPublishedMount(source, target, readOnly)
-	if err != nil || !mounted {
-		_ = unmount(ctx, target)
-		if err == nil {
-			err = fmt.Errorf("target is not mounted after bind command succeeded")
-		}
-		return &mountMismatchError{message: err.Error()}
+// Remove exactly one mount. Never peel off a newly exposed sibling.
+func unmount(ctx context.Context, target string) error {
+	cmd := exec.CommandContext(ctx, "umount", "--", target)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("unmount %s: %w, output: %s", target, err, out)
 	}
 	return nil
-}
-
-func unmount(ctx context.Context, target string) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("unmount interrupted: %w", err)
-		}
-
-		mounted, err := isMountPoint(target)
-		if err != nil {
-			return fmt.Errorf("checking mount point: %w", err)
-		}
-		if !mounted {
-			klog.InfoS("Target is not mounted", "targetPath", target)
-			return nil
-		}
-
-		cmd := exec.CommandContext(ctx, "umount", target)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			if ctx.Err() != nil {
-				return fmt.Errorf("unmount interrupted: %w", ctx.Err())
-			}
-			if strings.Contains(string(out), "not mounted") || strings.Contains(string(out), "no mount point specified") {
-				return nil
-			}
-			return fmt.Errorf("unmount failed: %v, output: %s", err, string(out))
-		}
-	}
 }

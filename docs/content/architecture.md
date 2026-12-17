@@ -134,7 +134,8 @@ Device authorization and volume identity are persisted in Kubernetes rather than
 
 - A claimed `NVMeDevice` records the claim namespace, name, and immutable UID. The agent checks the live claim before provisioning or granting access. During [claim drain](/using/#draining-a-device-claim), explicit detach and verified deletion can continue while new grants are blocked.
 - Each new `NVMePartition` derives a backend-safe external identity from its immutable UID. CSI handles include namespace, name, and UID so same-named volumes in different namespaces cannot alias one another.
-- Legacy name-only volume handles remain readable only through a fail-safe compatibility path; ambiguous matches are never deleted.
+- The CSI node plugin derives the NQN from the handle and checks the live namespace and staging mount before publishing. See [mount verification](/internals/#nodepublishvolume).
+- Name-only handles cannot prove node-side ownership. Controller deletion retains a separate compatibility check for unambiguous legacy objects.
 
 Consumer-side ownership is also explicit. The chart declares `attachRequired: true`, the CSI controller implements `ControllerPublishVolume` and `ControllerUnpublishVolume`, and a durable `NVMeVolumeAttachment` authorizes exactly one node and host NQN at a time. The agent reserves the requested attachment UID on the partition before granting access. CSI deletes carry UID and resource-version preconditions to protect replacement objects. A competing node is rejected. Forced takeover requires an administrator to confirm fencing and annotate the current attachment before the agent revokes the old ACL and grants the replacement. Final corrected two-node hardware verification remains tracked as F25 in the [review findings](/review-findings/).
 

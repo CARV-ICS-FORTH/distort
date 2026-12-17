@@ -414,35 +414,45 @@ The Node service runs on every consumer node and is called by kubelet.
 
 Staging prepares the volume once at a node-level staging path:
 
-1. read NQN and portal information from `VolumeContext`;
+1. derive the expected NQN from the UID in the handle and check it against `VolumeContext`;
 2. execute `nvme connect -t rdma`;
 3. find the Linux NVMe controller and namespace corresponding to the NQN;
 4. wait for the device node to appear;
 5. detect whether the block device already has a filesystem;
-6. format it as ext4 when no filesystem is detected;
+6. format a blank device using the requested ext4 or XFS filesystem;
 7. mount it at kubelet's staging path.
 
 #### NodePublishVolume
 
-Publishing makes the staged mount available at the target path for a specific Pod. The current implementation uses a bind mount from the staging path to the target path.
+The node reconstructs the NQN from the canonical CSI handle on every
+request, including after a restart. It resolves the live RDMA controller
+and namespace 1 and compares the device number to the staging entry in
+`/proc/self/mountinfo`. The stage must be a writable mount of the filesystem
+root with the requested filesystem. A matching existing bind is reused only
+when device, root, filesystem, inode and access mode agree.
+
+On Linux the driver opens the source without following symlinks and
+checks the mount ID and device number on the descriptor. It uses
+`open_tree` to clone the mount, applies read-only access with
+`mount_setattr` when requested, then attaches the clone with `move_mount`.
+It verifies the live namespace and both mount records again. On failure
+the driver uses the retained descriptor to detach only the new clone.
+An ordinary directory cannot substitute for a missing staging mount.
 
 #### NodeUnpublishVolume
 
-Unpublishing unmounts the Pod-specific target path.
+Unpublish verifies ownership and removes one Pod mount. An absent target
+is already unpublished. Stacked or foreign mounts require investigation.
 
 #### NodeUnstageVolume
 
-Unstaging:
+Unstage checks for other mounts of the device before removing the stage
+and again before disconnecting the NQN. Remaining consumers block disconnect.
 
-1. unmounts the node staging path;
-2. disconnects the NVMe-oF controller by NQN.
-
-Staging and publishing are separate because a volume can be prepared once on a node and then made available to a workload path. This separation is required by the CSI capability that DISTORT advertises.
-
-Every staging, publishing, unpublishing, and unstaging path is validated before
-filesystem or NVMe side effects. Paths must be absolute, non-root, and already
-in canonical lexical form; relative, traversal-like, trailing-separator, and
-embedded-null inputs are rejected with `InvalidArgument`.
+All four operations acquire the NQN and participating paths together in
+the node process. The wait ends on request cancellation or after 30 seconds.
+Paths must be absolute, canonical and non-root. Publication also requires
+disjoint staging and target paths. See the [F35 checks](/local-testing/#p0-09-staging-mount-checks).
 
 ### 3.7 The node-driver-registrar sidecar
 
@@ -1108,7 +1118,7 @@ The current code has several areas that should be understood as engineering work
 - `GetDeviceByNQN` resolves the live controller and checks sysfs for a
   unique namespace with the requested NQN and NSID 1. It compares the
   block device's major and minor numbers before filesystem probing.
-  P0-09 separately covers staging mount integrity at publish time.
+  Publish rechecks the staging mount and the live namespace before and after binding.
 - Formatting supports ext4 and XFS, preserves an existing matching filesystem, and rejects a mismatch. Custom format flags and StorageClass mount options remain unsupported.
 - Only `SINGLE_NODE_WRITER` mounted volumes are admitted; additional access
   modes and raw block volumes are not implemented.

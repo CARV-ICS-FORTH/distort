@@ -213,7 +213,7 @@ kubectl get nvmedeviceclaims
 
 ## Upgrading allocation recovery
 
-The following steps apply to development builds through P0-08. The
+The following steps apply to development builds through P0-09. The
 published 0.5.0 image predates the changes. Use a matching build, chart
 and CRDs when evaluating them in the disposable lab.
 
@@ -229,7 +229,8 @@ and CRDs when evaluating them in the disposable lab.
 3. Apply the chart RBAC, including the CSI controller's permission to read
    [device claims](#draining-a-device-claim). Stop old scheduler instances.
    Upgrade the manager first and verify the reservations below. Then upgrade
-   provider agents and finally the CSI controller. Use the matching target
+   provider agents and the CSI controller. Check [node compatibility](#verifying-csi-node-mounts)
+   before rolling out the CSI node plugin. Use the matching target
    binary with the [initialization RPC](#isolation-on-reuse).
 4. Confirm live device identities, existing allocations and attachment
    owners before resuming operations. Keep old agents stopped. A downgrade
@@ -250,6 +251,27 @@ verify the recorded identities. If setup or creation was interrupted and
 there is no conclusive result, preserve the reservation and finalizer.
 Do not reset the phase, remove identifiers, create replacement storage
 or force-remove the finalizer. See the [recovery decision table](/internals/#64-allocation-and-recovery).
+
+### Verifying CSI node mounts
+
+P0-09 requires Linux support for `openat2`, mount IDs from `statx`,
+`open_tree`, `move_mount` and, for read-only volumes, `mount_setattr`.
+Check that the node plugin's runtime permits these operations. The
+[private mount test](/local-testing/#private-linux-mount-test) checks
+the host kernel. Verify the deployed runtime separately in the lab.
+
+Inventory PV handles before upgrading. The node plugin refuses name-only
+handles and NQNs that disagree with the UID-derived identity. Resolve
+legacy volumes under a maintenance plan before changing the node plugin.
+Never guess a volume's identity from its name or edit a handle to bypass
+the check.
+
+If publish returns `FailedPrecondition`, check the live namespace and
+compare its major and minor numbers with the staging mount in the node
+plugin's mount table. Confirm the filesystem, mount root `/` and writable
+stage. Restore the original device and let kubelet restage it. Creating
+an empty directory cannot restore a mount. Finish unpublishing consumers
+before unstaging or disconnecting the volume.
 
 ### Checking device reservations
 

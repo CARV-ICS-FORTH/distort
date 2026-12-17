@@ -1,8 +1,8 @@
 # DISTORT P0 storage safety remediation plan
 
-**Status on 17 December 2026.** P0-01 through P0-07 are committed on the local `dev` branch. P0-08 is implemented and tested in the working tree based on `1b2fc7c`. No package has full hardware sign-off. The production decision remains **no-go**.
+**Status on 17 December 2026.** P0-01 through P0-08 are committed on the local `dev` branch. P0-09 is implemented and tested in the working tree based on `02749b6`. No package has full hardware sign-off. The production decision remains **no-go**.
 
-**Next work is [P0-09](#p0-09-staging-mount-integrity).** Start with the F35 staging and publish regressions. The [Linux validation handoff](linux-validation-handoff-p0-01-to-03.md) records the local evidence and the separate lab work for P0-01 through P0-08.
+**Next work is [P0-10](#p0-10-single-writer-takeover).** Start with local F36 ordering tests. F25 remains a guarded hardware check. The [Linux validation handoff](linux-validation-handoff-p0-01-to-03.md) records the local evidence and the separate lab work for P0-01 through P0-09.
 
 **Baseline** — [Audit of 16 December 2026](audit-2026-12-16.md), revision `51402d96df4003ae0496e0d496b2f4ba867dcdfb`, version 0.5.0. The findings identify source-level gaps and risks. Reproduce the relevant behavior before claiming a runtime failure.
 
@@ -10,7 +10,7 @@
 
 ## 1. Scope and sequencing
 
-The ten P0 priorities in audit section 11 map to work packages below. The plan also includes every P0 scenario in audit section 8. F25 remains a guarded hardware test. F26–F34, F37 and F42 now have host coverage. Selection varies by test layer. See the [coverage and selection guide](../content/testing.md#p0-storage-safety-coverage). The additional safety work under B10, B12, B16, B18, B24 and B28 is limited to dependencies of these P0 fixes. The broader P1 backlog remains open.
+The ten P0 priorities in audit section 11 map to work packages below. The plan also includes every P0 scenario in audit section 8. F25 remains a guarded hardware test. F26–F35, F37 and F42 now have host coverage. Selection varies by test layer. See the [coverage and selection guide](../content/testing.md#p0-storage-safety-coverage). The additional safety work under B10, B12, B16, B18, B24 and B28 is limited to dependencies of these P0 fixes. The broader P1 backlog remains open.
 
 | Order | Work package | Audit findings | Required scenarios | Depends on | Suggested owner |
 |---|---|---|---|---|---|
@@ -39,8 +39,9 @@ The package sections below retain the original requirements and acceptance scena
 | P0-05 | `bc78c2b` | [F30 and F31](../content/local-testing.md#p0-05-conditional-deletion-checks) exercise UID and version conflicts, replacement lifetimes and grant ordering against the API server. | Check sidecar retries, garbage collection and replacement access and data during F4 and attachment tests. |
 | P0-06 | `136f5e6` | [F32](../content/local-testing.md#p0-06-claim-drain-checks) traces claim ownership and finalizers through two namespaces, simulated ACL removal and lost replies. | Verify continued I/O during drain, actual revocation, namespace deletion, agent outage and sibling checksums. |
 | P0-07 | `1b2fc7c` | [F33](../content/local-testing.md#p0-07-cold-spdk-cleanup-checks) covers same-boot controller recovery, conflicting inventories, repeat deletion and capacity retention. | Delete the last volume with a stopped target, repeat after agent restart, independently reload the store, verify a sibling and rerun F5 and F17. |
-| P0-08 | Working tree | [F34 and F37](../content/local-testing.md#p0-08-backend-and-capacity-checks) cover independent manager clients, backend conflicts, lost writes, claim changes, legacy assignments and cleanup. | Repeat with overlapping manager processes, delayed provider setup, real driver transitions and verified teardown. |
-| P0-09–11 | Planned | F35 is next. F36, F44 and F50 remain planned. F25 has a guarded test. | Mount integrity, ordered writer takeover and recovery under provider or metadata loss. |
+| P0-08 | `02749b6` | [F34 and F37](../content/local-testing.md#p0-08-backend-and-capacity-checks) cover independent manager clients, backend conflicts, lost writes, claim changes, legacy assignments and cleanup. | Repeat with overlapping manager processes, delayed provider setup, real driver transitions and verified teardown. |
+| P0-09 | Working tree | [F35](../content/local-testing.md#p0-09-staging-mount-checks) covers missing and replaced mounts, overlapping RPCs, cancellation and retries. A private Linux namespace exercised real writable and read-only binds on tmpfs. | Check kubelet propagation, host and Pod mount tables, the sentinel and remounts across a CSI restart on both backends. |
+| P0-10–11 | Planned | F36 is next. F25 has a guarded test. F44 and F50 remain planned. | Ordered writer takeover and recovery under provider or metadata loss. |
 
 The P0-04 release-container probe stopped with an illegal instruction before live RPC capture. Use a candidate image built from the reviewed checkout and verify CPU compatibility before running the lab suite. Host checks can proceed independently.
 
@@ -258,6 +259,10 @@ Use envtest barriers around reads and writes, including injected conflicts again
 ## P0-09 Staging mount integrity
 
 **Location** — [Stage, publish and bind operations](../../internal/csi/node_server.go) and [mount verification](../../internal/csi/mountinfo.go).
+
+**Baseline at `02749b6`.** An ordinary staging directory produced one bind attempt and CSI success in the regression fixture. The fixed path returns `FailedPrecondition` before cloning a mount.
+
+**Implemented locally.** [Operation locking](../../internal/csi/node_operations.go) covers the volume NQN and all participating paths. [Publish verification](../../internal/csi/publish.go) resolves the live namespace from the immutable handle and rechecks both mounts after attachment. The [Linux bind implementation](../../internal/csi/bind_linux.go) sets read-only access on a detached clone and retains its descriptor for rollback. [Cleanup](../../internal/csi/node_cleanup.go) checks the device and remaining consumers before disconnecting. No new CRDs or RBAC are required.
 
 **Required behavior.** Publishing is allowed only from the verified staging mount of this volume. An ordinary directory, another volume's staging mount or a stale path cannot satisfy the request.
 
