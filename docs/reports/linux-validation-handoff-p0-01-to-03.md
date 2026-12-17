@@ -1,5 +1,35 @@
 # Linux validation handoff for P0-01 through P0-03
 
+**P0-06 follow-up on 2026-12-17.** Local changes based on P0-05 commit
+`bc78c2b` passed Linux host tests, lint, Go builds and the race suite.
+Before the fix, `TestF32ClaimDrain/terminating` left the attachment in
+place with zero revocation calls. Both F32 envtest specs passed against
+Kubernetes 1.35. Independent clients drove the claim and provider paths.
+The API server and etcd were real. The target ACLs and lvol inventory
+were simulated. The second spec covered missing and replaced claims.
+
+The first spec used two same-named partitions in different namespaces.
+Times are UTC and UIDs are abbreviated. Each lost reply followed the
+simulated mutation. A retry had to confirm cleanup before release.
+
+| Time | F32 observation |
+|---|---|
+| 10:51:59.115 | Claim `6aade071` reported `WaitingForPartitions` and retained device ownership. |
+| 10:51:59.139 | Partition `11709798` reported `RevocationUnverified` after the lost ACL reply. Attachment protection remained. |
+| 10:51:59.149 | The retry confirmed revocation and attachment `8d049059` was gone. |
+| 10:51:59.159 | The lost deletion reply left `11709798` protected with `TeardownUnverified`. |
+| 10:51:59.179 | The first partition was gone. The sibling still had its allocation and host access. |
+| 10:51:59.192 | Sibling `0161b5a1` reported `WaitingForDetach` after partition deletion was requested first. |
+| 10:51:59.201 | Attachment `314e4cca` was gone after revocation. |
+| 10:51:59.210 | The sibling partition was gone after backing cleanup. |
+| 10:51:59.218 | The claim was gone and device `d790ddd4` had no owner at version 247. |
+
+No cluster, container or hardware was used for P0-06. Follow the
+[F32 lab checks](../content/local-testing.md#p0-06-claim-drain-checks)
+for live writer continuity, sibling checksums, target fencing, namespace
+deletion and agent outage recovery. Upgrade the CSI controller's claim
+read permission with the chart. P0-07 covers cold SPDK teardown.
+
 **P0-05 follow-up on 2026-12-17.** Local changes based on P0-04 commit
 `81e8460` passed Linux host tests, envtest, race checks, lint and Go builds.
 Before the fix, the fake API accepted both stale deletes. The replacement

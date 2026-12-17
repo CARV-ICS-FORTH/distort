@@ -205,6 +205,18 @@ func (cs *ControllerServer) checkPublishPartition(ctx context.Context, expected 
 	if !samePartition(expected, &current) || current.Status.State != storagev1alpha1.NVMePartitionStateExported {
 		return status.Error(codes.Aborted, "Partition changed during publish")
 	}
+	// A publish or forced takeover must not create a pending owner while
+	// the original claim drains. Unpublish intentionally skips this check.
+	if ref := current.Spec.ClaimRef; ref != nil {
+		var claim storagev1alpha1.NVMeDeviceClaim
+		err := cs.k8sClient.Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, &claim)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return status.Errorf(codes.Internal, "Read owning claim: %v", err)
+		}
+		if err != nil || claim.UID != ref.UID || !claim.DeletionTimestamp.IsZero() || !claim.Status.Active {
+			return status.Error(codes.FailedPrecondition, "The owning device claim is no longer active")
+		}
+	}
 	if ready != nil {
 		fingerprint, present := ready.Annotations[attachmentidentity.FingerprintAnnotation]
 		if present && (fingerprint != current.Spec.RequestFingerprint || current.Annotations[attachmentidentity.GrantAnnotation] != string(ready.UID)) {

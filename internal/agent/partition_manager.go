@@ -207,9 +207,15 @@ func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partit
 	if attachment != nil && !validAttachmentRef(partition, attachment) {
 		return fmt.Errorf("attachment does not belong to partition")
 	}
+	if attachment != nil && !attachment.DeletionTimestamp.IsZero() {
+		return p.revokeAttachment(ctx, partition, attachment, backend)
+	}
 	desiredHost := authorizedHost(partition, attachment)
 	if desiredHost != "" {
 		if err := p.reserveAccess(ctx, partition, attachment); err != nil {
+			return err
+		}
+		if _, err := p.verifyDeviceOwner(ctx, partition, false); err != nil {
 			return err
 		}
 	}
@@ -223,14 +229,6 @@ func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partit
 	if attachment == nil {
 		return nil
 	}
-	if !attachment.DeletionTimestamp.IsZero() {
-		if controllerutil.ContainsFinalizer(attachment, attachmentidentity.Finalizer) {
-			base := attachment.DeepCopy()
-			controllerutil.RemoveFinalizer(attachment, attachmentidentity.Finalizer)
-			return p.Patch(ctx, attachment, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
-		}
-		return nil
-	}
 	if desiredHost == "" {
 		return p.setAttachmentCondition(ctx, attachment,
 			metav1.ConditionFalse, "AttachmentIdentityInvalid", "Attachment volume or host identity does not match the partition")
@@ -239,32 +237,31 @@ func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partit
 		metav1.ConditionTrue, "TargetAccessAuthorized", "Provider target exclusively authorizes the attached node host NQN")
 }
 
-func (p *PartitionManager) releaseAttachmentAfterUnexport(ctx context.Context, partition *storagev1alpha1.NVMePartition) error {
-	attachment, err := p.attachmentForPartition(ctx, partition)
-	if err != nil || attachment == nil {
+// A protected attachment must go through verified revocation, even if it
+// appeared after the first read. Only an ungranted request may be discarded.
+func (p *PartitionManager) removePendingBeforeTeardown(ctx context.Context, partition *storagev1alpha1.NVMePartition) error {
+	a, err := p.attachmentForPartition(ctx, partition)
+	if err != nil || a == nil {
 		return err
 	}
-	if !validAttachmentRef(partition, attachment) {
-		return fmt.Errorf("attachment does not belong to terminating partition")
+	if !validAttachmentRef(partition, a) || controllerutil.ContainsFinalizer(a, attachmentidentity.Finalizer) {
+		return fmt.Errorf("attachment changed before teardown")
 	}
-	if attachment.DeletionTimestamp.IsZero() {
-		err := p.Delete(ctx, attachment, client.Preconditions{UID: &attachment.UID, ResourceVersion: &attachment.ResourceVersion})
-		if err != nil {
-			return client.IgnoreNotFound(err)
-		}
-		current, err := p.attachmentForPartition(ctx, partition)
-		if err != nil || current == nil {
-			return err
-		}
-		if current.UID != attachment.UID || current.Spec != attachment.Spec || current.DeletionTimestamp.IsZero() {
-			return fmt.Errorf("attachment changed during teardown")
-		}
-		attachment = current
+	if !a.DeletionTimestamp.IsZero() {
+		return nil
 	}
-	if controllerutil.ContainsFinalizer(attachment, attachmentidentity.Finalizer) {
-		base := attachment.DeepCopy()
-		controllerutil.RemoveFinalizer(attachment, attachmentidentity.Finalizer)
-		return p.Patch(ctx, attachment, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+	if _, pending := a.Annotations[attachmentidentity.FingerprintAnnotation]; !pending || a.Status.ObservedAttachmentID != "" {
+		return fmt.Errorf("cannot verify pending attachment %s", a.Name)
+	}
+	if err := p.Delete(ctx, a, client.Preconditions{UID: &a.UID, ResourceVersion: &a.ResourceVersion}); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	current, err := p.attachmentForPartition(ctx, partition)
+	if err != nil || current == nil {
+		return err
+	}
+	if current.UID != a.UID || current.Spec != a.Spec || current.DeletionTimestamp.IsZero() || controllerutil.ContainsFinalizer(current, attachmentidentity.Finalizer) {
+		return fmt.Errorf("attachment changed during teardown")
 	}
 	return nil
 }
@@ -341,6 +338,9 @@ func (p *PartitionManager) verifyProvisioningAuthorization(ctx context.Context, 
 
 func (p *PartitionManager) verifyDeviceOwner(ctx context.Context, partition *storagev1alpha1.NVMePartition, recoveringExistingAllocation bool) (*storagev1alpha1.NVMeDevice, error) {
 	claimRef := partition.Spec.ClaimRef
+	if claimRef == nil || claimRef.UID == "" {
+		return nil, fmt.Errorf("missing claim identity for %s", partition.Name)
+	}
 	var claim storagev1alpha1.NVMeDeviceClaim
 	claimKey := types.NamespacedName{Namespace: claimRef.Namespace, Name: claimRef.Name}
 	if err := p.reader().Get(ctx, claimKey, &claim); err != nil {
@@ -498,10 +498,10 @@ func (p *PartitionManager) assignedDeviceName(ctx context.Context, partition *st
 		var claim storagev1alpha1.NVMeDeviceClaim
 		claimKey := types.NamespacedName{Namespace: claimRef.Namespace, Name: claimRef.Name}
 		if err := p.reader().Get(ctx, claimKey, &claim); err == nil {
-			if claim.UID != claimRef.UID {
-				return "", fmt.Errorf("NVMeDeviceClaim %s UID does not match the allocation", claimKey)
-			}
-			if claim.Status.MatchedDevice != "" && claim.Status.NodeName == partition.Spec.NodeName &&
+			// A replacement claim cannot supply a device name for cleanup.
+			// Fall back to the original node and serial, then check ownership
+			// on the device before any status write.
+			if claim.UID == claimRef.UID && claim.Status.MatchedDevice != "" && claim.Status.NodeName == partition.Spec.NodeName &&
 				claim.Spec.SerialNumber == partition.Spec.ParentDeviceSerialNumber {
 				return claim.Status.MatchedDevice, nil
 			}
@@ -567,7 +567,7 @@ func (p *PartitionManager) clearInactiveBackend(ctx context.Context, partition *
 	for _, candidate := range partitions.Items {
 		if candidate.Spec.ParentDeviceSerialNumber == partition.Spec.ParentDeviceSerialNumber &&
 			(candidate.Namespace != partition.Namespace || candidate.Name != partition.Name) &&
-			candidate.DeletionTimestamp.IsZero() {
+			(candidate.DeletionTimestamp.IsZero() || controllerutil.ContainsFinalizer(&candidate, partitionFinalizer)) {
 			return nil
 		}
 	}
@@ -604,6 +604,10 @@ func (p *PartitionManager) reconcilePartitionDeletion(
 	logger := log.FromContext(ctx)
 	logger.Info("Cleaning up NVMePartition", "partition", partition.Name)
 
+	if err := p.removePendingBeforeTeardown(ctx, partition); err != nil {
+		return err
+	}
+
 	// A Planned or Preparing request has never issued a volume create.
 	// An unknown creation result or a legacy path alone cannot authorize
 	// physical deletion. Preserve the finalizer and the operator's evidence.
@@ -620,16 +624,20 @@ func (p *PartitionManager) reconcilePartitionDeletion(
 	if !recordedAllocation(partition) {
 		return fmt.Errorf("cannot verify original allocation for deletion, operator review required")
 	}
+	if partition.Status.VolumeID != "" || partition.Status.AllocationPhase != "" {
+		if err := (allocation{part: partition}).validateOwner(); err != nil {
+			return err
+		}
+	}
 	nqn := partition.Status.NQN
+	if nqn != "" && nqn != volumeidentity.NQN(externalID) {
+		return fmt.Errorf("refusing teardown of foreign NQN %s", nqn)
+	}
 	if nqn == "" {
 		nqn = volumeidentity.NQN(externalID)
 	}
 	if err := resolved.targetBackend.UnexportVolume(ctx, nqn); err != nil {
 		logger.Error(err, "Failed to unexport NVMe target", "nqn", nqn)
-		return err
-	}
-	if err := p.releaseAttachmentAfterUnexport(ctx, partition); err != nil {
-		logger.Error(err, "Failed to release NVMeVolumeAttachment after target removal")
 		return err
 	}
 
@@ -870,9 +878,6 @@ func (p *PartitionManager) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, nil
 	}
 	deleting := partition.GetDeletionTimestamp() != nil
-	if !deleting && partitionHasTerminalFailure(&partition) {
-		return ctrl.Result{}, nil
-	}
 	resolved, failureReason, err := resolvePartitionPlugins(&partition)
 	if err != nil {
 		logger.Error(err, "Failed to resolve NVMePartition plugins", "reason", failureReason)
@@ -880,6 +885,18 @@ func (p *PartitionManager) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return p.terminalProvisioningFailure(ctx, &partition, failureReason, err)
 		}
 		return ctrl.Result{}, err
+	}
+	// Process explicit detach before claim authorization, including when
+	// namespace deletion has already marked the partition for deletion.
+	a, err := p.attachmentForPartition(ctx, &partition)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if handled, result, err := p.drainAttachment(ctx, &partition, a, resolved.targetBackend); handled {
+		return result, err
+	}
+	if !deleting && partitionHasTerminalFailure(&partition) {
+		return ctrl.Result{}, nil
 	}
 	externalID, volumeID := identitiesForPartition(&partition)
 	if deleting {
@@ -890,7 +907,11 @@ func (p *PartitionManager) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			}
 			defer func() { _ = lock.Close() }()
 		}
-		return ctrl.Result{}, p.reconcilePartitionDeletion(ctx, req.NamespacedName, &partition, resolved, externalID)
+		if err := p.reconcilePartitionDeletion(ctx, req.NamespacedName, &partition, resolved, externalID); err != nil {
+			_, statusErr := p.waitForCleanup(ctx, &partition, "TeardownUnverified", err)
+			return ctrl.Result{}, errors.Join(err, statusErr)
+		}
+		return ctrl.Result{}, nil
 	}
 	if err := storageoptions.Validate(resolved.targetBackendName, partition.Spec.TargetOptions); err != nil {
 		return p.terminalProvisioningFailure(ctx, &partition, "InvalidOptions", err)
@@ -900,6 +921,9 @@ func (p *PartitionManager) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return p.terminalProvisioningFailure(ctx, &partition, "InvalidCapacity", fmt.Errorf("invalid partition capacity %q: %w", partition.Spec.Size.String(), err))
 	}
 	if _, err := p.verifyProvisioningAuthorization(ctx, &partition); err != nil {
+		if cleanupErr := p.cancelPendingAttachment(ctx, &partition, a); cleanupErr != nil {
+			return ctrl.Result{}, cleanupErr
+		}
 		return p.rejectUnauthorizedProvisioning(ctx, &partition, err)
 	}
 	if err := p.setClaimAuthorizationCondition(ctx, &partition, metav1.ConditionTrue, "ClaimOwnershipVerified", "The live owning claim authorizes this allocation"); err != nil {
@@ -922,6 +946,7 @@ func (p *PartitionManager) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 func (p *PartitionManager) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&storagev1alpha1.NVMePartition{}).
+		Watches(&storagev1alpha1.NVMeDeviceClaim{}, handler.EnqueueRequestsFromMapFunc(p.partitionsForClaim)).
 		Watches(&storagev1alpha1.NVMeVolumeAttachment{}, handler.EnqueueRequestsFromMapFunc(
 			func(_ context.Context, object client.Object) []reconcile.Request {
 				attachment, ok := object.(*storagev1alpha1.NVMeVolumeAttachment)

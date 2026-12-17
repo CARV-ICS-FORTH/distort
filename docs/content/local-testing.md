@@ -440,6 +440,38 @@ on disposable volumes. Check that pending attachments without grants are
 collected after partition deletion, that no new ACL appears on a terminating
 volume and that a replacement retains its data and host access.
 
+## P0-06 claim drain checks
+
+After `make test` installs the envtest assets, run the focused F32 tests.
+
+```bash
+go test -count=1 -race -v ./internal/agent ./internal/agent/plugins ./internal/csi -run '^TestF32'
+KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)" \
+  go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.label-filter=F32 -ginkgo.v
+```
+
+Both envtest specs should pass. Compare the timestamped claim, attachment
+and partition transitions. The tests drive reconcilers with independent API
+clients, simulate provider state and lose two replies after mutations. They
+also cover a missing claim and a new claim with the old name. The plugin
+tests use local RPC, GPT and configfs fixtures.
+
+In the guarded three-node lab only, repeat on disposable kernel and SPDK
+volumes. Use two namespaces on one claim. Save each volume's identity and
+the checksum of a stable file on the sibling. While a Pod writes to the
+first volume, request claim deletion without waiting. Verify continued I/O,
+unchanged host access and rejection of a competing publish. Stop the Pod,
+wait for detach and delete its PVC. Verify the sibling checksum and access
+before draining it. Repeat with concurrent namespace deletion and a temporary
+provider agent outage.
+
+Record UTC timestamps, UIDs, conditions, finalizers and provider inventory.
+Confirm that the original host loses access before attachment release,
+the exact export and backing allocation disappear before partition release,
+and the device stays claimed until the last partition is gone. Restore the
+agent and verify eventual cleanup without removing finalizers. Follow the
+[drain procedure](/using/#draining-a-device-claim) if progress stops.
+
 ## Manual end-to-end test
 
 This exercise claims a discovered device, dynamically provisions a volume, writes data, recreates the consumer Pod, and verifies persistence. It uses the kernel target backend; replace `kernel` with `spdk` only after resetting the lab because a physical controller cannot safely switch backends while allocations exist.

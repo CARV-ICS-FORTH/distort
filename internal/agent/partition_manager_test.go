@@ -285,11 +285,20 @@ func (b *recordingHostAccessBackend) ReconcileHostAccess(_ context.Context, _ st
 	return nil
 }
 
-func TestPartitionManagerAuthorizesAndRevokesAttachmentHost(t *testing.T) {
-	partition := &storagev1alpha1.NVMePartition{
-		ObjectMeta: metav1.ObjectMeta{Name: "volume", Namespace: "default", UID: types.UID("11111111-1111-1111-1111-111111111111")},
-		Status:     storagev1alpha1.NVMePartitionStatus{NQN: "nqn.test:volume", State: storagev1alpha1.NVMePartitionStateExported},
+func (b *recordingHostAccessBackend) RevokeHost(ctx context.Context, r plugins.Revocation) error {
+	if len(b.hosts) == 0 || b.hosts[len(b.hosts)-1] != r.HostNQN {
+		return errors.New("wrong host")
 	}
+	return b.ReconcileHostAccess(ctx, r.NQN, "")
+}
+
+func TestPartitionManagerAuthorizesAndRevokesAttachmentHost(t *testing.T) {
+	manager, partition, _, _ := guardFixture(t)
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(partition)}
+	if _, err := manager.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	partition = readPartition(t, manager, req)
 	attachment := &storagev1alpha1.NVMeVolumeAttachment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: attachmentidentity.Name(partition.UID), Namespace: partition.Namespace,
@@ -302,8 +311,11 @@ func TestPartitionManagerAuthorizesAndRevokesAttachmentHost(t *testing.T) {
 			AttachmentID: "attachment-a",
 		},
 	}
-	testClient := newPartitionManagerClient(t, partition, attachment)
-	manager := &PartitionManager{Client: testClient, NodeName: "provider-a"}
+	attachment.UID = "consumer-uid"
+	testClient := manager.Client
+	if err := testClient.Create(t.Context(), attachment); err != nil {
+		t.Fatal(err)
+	}
 	backend := &recordingHostAccessBackend{}
 	if err := manager.reconcileAttachmentAccess(context.Background(), partition, backend); err != nil {
 		t.Fatalf("authorizing attachment: %v", err)
@@ -327,6 +339,7 @@ func TestPartitionManagerAuthorizesAndRevokesAttachmentHost(t *testing.T) {
 	if ready.DeletionTimestamp.IsZero() {
 		t.Fatal("attachment did not enter deletion while fencing finalizer was present")
 	}
+	partition = readPartition(t, manager, req)
 	if err := manager.reconcileAttachmentAccess(context.Background(), partition, backend); err != nil {
 		t.Fatalf("revoking attachment: %v", err)
 	}
@@ -731,7 +744,7 @@ func TestSPDKTeardownPassesThePersistedLvolIdentity(t *testing.T) {
 			VolumeManager:            manager.Name(),
 		},
 		Status: storagev1alpha1.NVMePartitionStatus{
-			NQN: "nqn.test:spdk-delete", ExternalID: "volume-id", AllocatedCapacity: resource.MustParse("100Mi"),
+			NQN: volumeidentity.NQN("volume-id"), ExternalID: "volume-id", AllocatedCapacity: resource.MustParse("100Mi"),
 			BackendVolumeID: "lvs_node-a-serial-1n1/volume-id",
 			SPDKBaseBdev:    "node-a-serial-1n1",
 			SPDKLvstoreName: "lvs_node-a-serial-1n1",
@@ -788,7 +801,7 @@ func TestSPDKTeardownRetriesAfterUnexportBeforeLvolDeletion(t *testing.T) {
 			VolumeManager:            manager.Name(),
 		},
 		Status: storagev1alpha1.NVMePartitionStatus{
-			NQN:             "nqn.test:retry-spdk-delete",
+			NQN:             volumeidentity.NQN("volume"),
 			BackendVolumeID: "store/volume", ExternalID: "volume", AllocatedCapacity: resource.MustParse("64Mi"),
 			SPDKBaseBdev: "diskn1", SPDKLvstoreName: "store", SPDKLvstoreUUID: "store-id", SPDKLvolName: "volume", SPDKLvolUUID: "volume-id",
 		},
@@ -848,17 +861,32 @@ func TestF30AgentSerializesGrants(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			part, a := f31Objects()
+			manager, placed, _, _ := guardFixture(t)
+			part.Spec.ClaimRef = placed.Spec.ClaimRef
+			part.Spec.NodeName = placed.Spec.NodeName
+			part.Spec.ParentDeviceSerialNumber = placed.Spec.ParentDeviceSerialNumber
 			live := part.DeepCopy()
 			switch scenario {
-			case "terminating":
-				now := metav1.Now()
-				live.DeletionTimestamp = &now
 			case "changed fingerprint":
 				live.Spec.RequestFingerprint = "changed"
 			case "stale request":
 				a.Annotations[attachmentidentity.FingerprintAnnotation] = "stale"
 			}
-			manager := &PartitionManager{Client: newPartitionManagerClient(t, live, a)}
+			if err := manager.Create(ctx, live); err != nil {
+				t.Fatal(err)
+			}
+			live.Status = part.Status
+			if err := manager.Status().Update(ctx, live); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "terminating" {
+				if err := manager.Delete(ctx, live); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := manager.Create(ctx, a); err != nil {
+				t.Fatal(err)
+			}
 			backend := &recordingHostAccessBackend{}
 			err := manager.reconcileAttachmentAccess(ctx, part, backend)
 			if scenario != "grant" {
@@ -912,7 +940,7 @@ func TestF31AgentPreservesReplacement(t *testing.T) {
 	// Deliberately reuse AttachmentID to independently exercise the UID check.
 	c := newPartitionManagerClient(t, part, old)
 	manager := &PartitionManager{Client: replaceAfterDelete{Client: c, replacement: next, t: t}}
-	if err := manager.releaseAttachmentAfterUnexport(ctx, part); err == nil {
+	if err := manager.removePendingBeforeTeardown(ctx, part); err == nil {
 		t.Fatal("cleanup continued against replacement")
 	}
 	if err := manager.setAttachmentCondition(ctx, old, metav1.ConditionTrue, "Stale", "late grant"); err == nil {

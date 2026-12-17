@@ -355,5 +355,12 @@ func (pv *PartedVolumeManager) DeleteVolume(ctx context.Context, devicePath stri
 	}
 	klog.InfoS("Removing verified partition", "partitionNumber", number, "volume", volumeName, "devicePath", devicePath)
 	_, err = runParted(ctx, "-s", devicePath, "rm", strconv.Itoa(number))
-	return err
+	if err != nil {
+		return err
+	}
+	after, err := inspectPartition(ctx, devicePath, volumeName, 0)
+	if !errors.Is(err, ErrVolumeAbsent) || after.DiskUUID != identity.DiskUUID {
+		return fmt.Errorf("could not verify removal of partition %s on original disk: %v", volumeName, err)
+	}
+	return nil
 }

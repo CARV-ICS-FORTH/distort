@@ -278,6 +278,36 @@ before cleanup. CSI unpublish has no attachment ID in its request. An
 empty node ID applies to the owner observed at the first read, even if a
 previous owner has already gone.
 
+### Draining a device claim
+
+Upgrade the Helm RBAC along with the controllers. If you manage RBAC
+separately, grant the CSI controller `get` on `nvmedeviceclaims` in the
+`storage.distort.io` API group across claim namespaces. It checks the
+owning claim on publish, including forced takeover.
+
+Deleting an `NVMeDeviceClaim` stops new allocations, grants and export
+recovery. The provider leaves a working attachment in place until detach.
+Plan to finish writes and unmount while the original target is still
+available. A failed target will not be recreated during drain.
+
+1. Stop consumers and let Kubernetes unmount and detach each volume.
+   The provider verifies the attachment, allocation and target before
+   releasing the attachment finalizer. A missing or replaced claim cannot
+   authorize a new grant. It does not prevent verified detach.
+2. Once data is safe to discard, delete the PVCs or follow your retained
+   volume policy. Claim deletion alone does not delete PVCs or partitions.
+3. Check all namespaces for partitions referencing the original claim UID.
+   The claim reports `Bound=False` with reason `WaitingForPartitions` and
+   retains device ownership until every dependent partition is gone.
+
+On a partition with `CleanupBlocked=True`, `WaitingForDetach` means a
+protected attachment still exists. Finish the consumer drain.
+`RevocationUnverified` or `TeardownUnverified` means the provider could
+not confirm access removal or storage cleanup. Restore the agent and
+original target inventory, check the recorded identities against the
+provider, and let reconciliation retry. Investigate any identity mismatch
+before intervening. Never strip finalizers to free a device.
+
 ## Dynamic Storage Provisioning
 
 Once hardware claims are active, developers can request volume allocations using standard Kubernetes StorageClasses and PVCs.

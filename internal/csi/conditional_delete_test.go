@@ -291,3 +291,59 @@ func TestF30PublishRejectsTerminatingPartition(t *testing.T) {
 		t.Fatalf("unexpected attachment on deleting partition: %v %v", list.Items, err)
 	}
 }
+
+func TestF32PublishDeniedDuringClaimDrain(t *testing.T) {
+	ctx := t.Context()
+	cs, c := newControllerTestServer(t)
+	volume, err := cs.CreateVolume(ctx, validCreateRequest("draining", "default"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var part storage.NVMePartition
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "default", Name: "draining"}, &part); err != nil {
+		t.Fatal(err)
+	}
+	claim := &storage.NVMeDeviceClaim{ObjectMeta: metav1.ObjectMeta{Name: "draining", Namespace: "default", Finalizers: []string{"test.distort.io/hold"}}}
+	if err := c.Create(ctx, claim); err != nil {
+		t.Fatal(err)
+	}
+	claim.Status.Active = true
+	if err := c.Update(ctx, claim); err != nil {
+		t.Fatal(err)
+	}
+	part.Spec.ClaimRef = &storage.NVMeDeviceClaimReference{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID}
+	if err := c.Update(ctx, &part); err != nil {
+		t.Fatal(err)
+	}
+	req := &csipb.ControllerPublishVolumeRequest{VolumeId: volume.Volume.VolumeId, NodeId: "owner", VolumeCapability: mountCapability(csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER)}
+	if _, err := cs.ControllerPublishVolume(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(ctx, claim); err != nil {
+		t.Fatal(err)
+	}
+	key := client.ObjectKey{Namespace: part.Namespace, Name: attachment.Name(part.UID)}
+	var a storage.NVMeVolumeAttachment
+	if err := c.Get(ctx, key, &a); err != nil {
+		t.Fatal(err)
+	}
+	a.Annotations[attachment.ForceDetachAnnotation] = req.NodeId
+	if err := c.Update(ctx, &a); err != nil {
+		t.Fatal(err)
+	}
+	req.NodeId = "new"
+	_, err = cs.ControllerPublishVolume(ctx, req)
+	requireCode(t, err, codes.FailedPrecondition)
+	after := &storage.NVMeVolumeAttachment{}
+	if err := c.Get(ctx, key, after); err != nil || after.UID != a.UID || after.ResourceVersion != a.ResourceVersion {
+		t.Fatalf("owner changed: %v %v", after, err)
+	}
+	if _, err := cs.ControllerUnpublishVolume(ctx, &csipb.ControllerUnpublishVolumeRequest{VolumeId: req.VolumeId, NodeId: "owner"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = cs.ControllerPublishVolume(ctx, req)
+	requireCode(t, err, codes.FailedPrecondition)
+	if err := c.Get(ctx, key, after); !apierrors.IsNotFound(err) {
+		t.Fatalf("created pending attachment while draining: %v", err)
+	}
+}

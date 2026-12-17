@@ -276,6 +276,10 @@ func (k *KernelBackend) CheckExport(
 	portalPort int,
 	options map[string]string,
 ) error {
+	return k.checkExport(ctx, nqn, blockPath, portalIP, portalPort, options, false)
+}
+
+func (k *KernelBackend) checkExport(ctx context.Context, nqn, blockPath, portalIP string, portalPort int, options map[string]string, allowDisconnected bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -315,6 +319,11 @@ func (k *KernelBackend) CheckExport(
 		return fmt.Errorf("kernel subsystem %s must expose exactly namespace 1", nqn)
 	}
 	linkPath := filepath.Join(portPath, "subsystems", nqn)
+	if allowDisconnected {
+		if _, err := os.Lstat(linkPath); os.IsNotExist(err) {
+			return nil
+		}
+	}
 	if !kernelLinkMatches(linkPath, subsystemPath) {
 		return fmt.Errorf("kernel subsystem %s is not linked to port %s", nqn, kernelPortID)
 	}
@@ -430,18 +439,29 @@ func (k *KernelBackend) ReconcileHostAccess(ctx context.Context, nqn, hostNQN st
 
 func (k *KernelBackend) UnexportVolume(ctx context.Context, nqn string) error {
 	klog.InfoS("Unexporting kernel NVMe-oF target", "nqn", nqn)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	subsysPath := filepath.Join(nvmetPath, "subsystems", nqn)
-	if _, err := os.Stat(subsysPath); os.IsNotExist(err) {
-		return nil
+	linkPath := filepath.Join(nvmetPath, "ports", kernelPortID, "subsystems", nqn)
+	if _, err := os.Lstat(subsysPath); os.IsNotExist(err) {
+		return verifyKernelExportAbsent(subsysPath, linkPath)
 	} else if err != nil {
 		return fmt.Errorf("inspect kernel target subsystem before unexport: %w", err)
 	}
-	if err := k.ReconcileHostAccess(ctx, nqn, ""); err != nil {
-		return fmt.Errorf("revoke kernel target host access before unexport: %w", err)
+	// Teardown must never re-link a disconnected subsystem or silently
+	// discard an unexpected host. Detach must have closed access first.
+	unrestricted, err := configValue(filepath.Join(subsysPath, "attr_allow_any_host"))
+	if err != nil {
+		return err
 	}
-
-	portPath := filepath.Join(nvmetPath, "ports", kernelPortID)
-	linkPath := filepath.Join(portPath, "subsystems", nqn)
+	hosts, err := os.ReadDir(filepath.Join(subsysPath, "allowed_hosts"))
+	if err != nil {
+		return err
+	}
+	if unrestricted != "0" || len(hosts) != 0 {
+		return fmt.Errorf("kernel target %s still permits access", nqn)
+	}
 
 	// Remove link
 	if err := os.Remove(linkPath); err != nil && !os.IsNotExist(err) {
@@ -464,5 +484,18 @@ func (k *KernelBackend) UnexportVolume(ctx context.Context, nqn string) error {
 		return fmt.Errorf("failed to remove subsystem: %w", err)
 	}
 
+	return verifyKernelExportAbsent(subsysPath, linkPath)
+}
+
+func verifyKernelExportAbsent(subsystem, link string) error {
+	// A missing configfs mount is not proof that the target is gone.
+	if _, err := os.ReadDir(filepath.Dir(subsystem)); err != nil {
+		return err
+	}
+	for _, path := range []string{subsystem, link} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			return fmt.Errorf("cannot verify absence of kernel target path %s: %v", path, err)
+		}
+	}
 	return nil
 }

@@ -167,7 +167,14 @@ func (r *NVMeDeviceClaimReconciler) finalizeClaim(ctx context.Context, claim *st
 		ref := partitions.Items[i].Spec.ClaimRef
 		if ref != nil && ref.UID == claim.UID {
 			logger.Info("Waiting for dependent NVMePartition deletion", "partition", client.ObjectKeyFromObject(&partitions.Items[i]))
-			return ctrl.Result{RequeueAfter: claimDeleteInterval}, nil
+			base := claim.DeepCopy()
+			claim.Status.Active = false
+			meta.SetStatusCondition(&claim.Status.Conditions, metav1.Condition{
+				Type: claimBoundCondition, Status: metav1.ConditionFalse, ObservedGeneration: claim.Generation,
+				Reason: "WaitingForPartitions", Message: fmt.Sprintf("Drain consumers and delete dependent volumes including %s. Device ownership is retained until partition cleanup completes.", client.ObjectKeyFromObject(&partitions.Items[i])),
+			})
+			err := r.Status().Patch(ctx, claim, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+			return ctrl.Result{RequeueAfter: claimDeleteInterval}, client.IgnoreNotFound(err)
 		}
 	}
 	if claim.Status.MatchedDevice != "" {
