@@ -13,7 +13,8 @@ edit code -> build image -> load image into the VMs -> Helm upgrade -> test
 There is no need to uninstall the Helm release or rebuild the VMs for each change.
 
 For a host-only checkout, use the [P0 test selection](/testing/#p0-storage-safety-coverage)
-and [P1-01 checks](#p1-01-kernel-port-ownership). Both use local processes and fixtures. Skip all VM, deployment, reset and
+and [P1 host checks](/testing/#p1-reliability-coverage). These use local
+processes and fixtures. Skip all VM, deployment, reset and
 hardware steps until the disposable lab is available.
 
 ## What the lab provides
@@ -755,6 +756,48 @@ workloads. These are manual cases. A Go test filter cannot run them.
    the fixture. Record logs and conditions. Stop on any ambiguous identity
    or unexpected mutation, preserve evidence and reset only the disposable
    lab. Follow the [port conflict guidance](/using/#kernel-listener-conflicts).
+
+## P1-02 inventory publication
+
+Run `make test` first to install envtest assets. These checks use a fake
+API client, temporary process fixtures, simulated targets and an isolated
+API server with etcd. They require no cluster or host storage access.
+
+```bash
+go test -count=1 -race -v -run '^Test(B22|B23|Reporter|F29Reporter|F29Collision|F30AgentSerializesGrants|F44)' ./internal/agent ./internal/csi
+go test -count=10 -race -run '^Test(B22|B23)' ./internal/agent
+KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)" \
+  go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.no-color -ginkgo.v -ginkgo.label-filter=B22
+```
+
+Confirm all eight device and list failures degrade the aggregate while
+healthy discovery sources remain true. A retry must recover without losing
+a claim. A stopped SPDK daemon and failed inspection must give different
+results. Check both simulated backends and the CSI outage cases. A failed
+report before a grant must prevent access. A failure during a grant must
+prevent acknowledgment. Confirm the six B22 controller specs ran, including
+the stale-generation placement case and the heartbeat update race.
+
+### Guarded inventory checks
+
+**Pending in the disposable Vagrant/K3s lab.** Use a matching development
+build and synthetic volumes. Record the image ID, resource versions, node
+generation, conditions, heartbeat times, claims, reservations and attachment
+IDs before and after each step.
+
+1. With one remote consumer writing numbered records, use a lab fixture to
+   interrupt a device status write for one provider while allowing node
+   status writes. Confirm `NVMePublicationFailed` with healthy sources.
+   Check that a new request restricted to that provider gains no placement
+   or access. Restore writes and observe a complete report and one grant.
+2. Separately stop reporting for longer than 45 seconds. Check that readers
+   refuse stale observations and that the manager records `StaleHeartbeat`
+   on reconciliation. Restart reporting and verify recovery on the original
+   endpoint with the same owners and reservations.
+3. Compare `status.activeExports` with assigned, non-deleting partitions
+   marked `Exported`. Independently capture target state, host access,
+   consumer sessions and acknowledged record checksums across both faults.
+   Retain discrepancies and logs before teardown. Repeat for both backends.
 
 ## Manual end-to-end test
 

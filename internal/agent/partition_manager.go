@@ -250,6 +250,18 @@ func (p *PartitionManager) kernelPortPeers(ctx context.Context, ip string, port 
 	return peers, nil
 }
 
+// A target or storage check can outlast the last complete report. Recheck
+// before granting access and again before acknowledging a successful grant.
+func (p *PartitionManager) confirmGrant(ctx context.Context, part *storagev1alpha1.NVMePartition, a *storagev1alpha1.NVMeVolumeAttachment) error {
+	if err := p.confirmAttachment(ctx, part, a); err != nil {
+		return err
+	}
+	if _, err := p.rdmaEndpoint(ctx, part); err != nil {
+		return errors.Join(err, p.unverifiedExport(ctx, part, err))
+	}
+	return nil
+}
+
 func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partition *storagev1alpha1.NVMePartition, backend plugins.TargetBackend) error {
 	attachment, err := p.attachmentForPartition(ctx, partition)
 	if err != nil {
@@ -269,7 +281,7 @@ func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partit
 		if _, err := p.verifyDeviceOwner(ctx, partition, false); err != nil {
 			return err
 		}
-		if err := p.confirmAttachment(ctx, partition, attachment); err != nil {
+		if err := p.confirmGrant(ctx, partition, attachment); err != nil {
 			return err
 		}
 	}
@@ -287,7 +299,7 @@ func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partit
 		return p.setAttachmentCondition(ctx, attachment,
 			metav1.ConditionFalse, "AttachmentIdentityInvalid", "Attachment volume or host identity does not match the partition")
 	}
-	if err := p.confirmAttachment(ctx, partition, attachment); err != nil {
+	if err := p.confirmGrant(ctx, partition, attachment); err != nil {
 		return err
 	}
 	return p.setAttachmentCondition(ctx, attachment,

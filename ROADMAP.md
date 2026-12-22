@@ -37,7 +37,9 @@ tracks twelve reliability and deployment packages and six operations
 packages. P1-01 covers [shared kernel ports](docs/content/using.md#kernel-listener-conflicts).
 The host regressions cover conflicts and verified sharing. Continuity of
 live I/O still needs the [guarded B13 checks](docs/content/local-testing.md#guarded-b13-checks).
-P1-02 addresses incomplete inventory publication.
+P1-02 gates placement and access on [complete inventory reports](docs/content/using.md#reading-node-health).
+[Deployed reporter recovery](docs/content/local-testing.md#guarded-inventory-checks)
+remains open. P1-03 covers orphan detection.
 
 ## Technical Features Roadmap
 

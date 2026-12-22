@@ -8,7 +8,7 @@ packages locally. Every hardware gate remains open. Production remains
 
 ## Scope and order
 
-P1-01 is committed locally. P1-02 is next. Work in table
+P1-01 and P1-02 are committed locally. P1-03 is next. Work in table
 order unless a dependency requires a different sequence. P1 covers reliability, interoperability and
 deployment safety. P2 covers operation at scale and repeatable release
 evidence. The twelve P1 and six P2 packages group related changes. Package
@@ -19,10 +19,10 @@ See [progress](#progress) for completed checks.
 | Audit scope | Disposition |
 |---|---|
 | B01–B12, B16, B18, B24, B28, B30 | Retain P0 regressions. Revisit reservation, ownership and recovery boundaries in P1-03, P1-06, P1-07, P1-09 and P2-04. |
-| B23 | P0-01 distinguishes a stopped SPDK process from failed inspection. Add negative command coverage in P1-02. |
+| B23 | P0-01 distinguishes a stopped SPDK process from failed inspection. P1-02 covers both outcomes with process fixtures. |
 | B13–B15, B17, B19–B22, B25–B27, B29 | Twelve findings still need implementation or evidence. B14 already refuses changed endpoints and B20 reports a generic failure. Retain those safeguards. |
 | D02, D03, D05–D07, D09 | Preserve the P0 documentation and hardware qualifications. |
-| D01, D04, D08 | Correct heartbeat ownership and the export counter in P1-02. Document full Linux prerequisites in P1-10. |
+| D01, D04, D08 | P1-02 documents heartbeat ownership and the export counter. Document full Linux prerequisites in P1-10. |
 | F1–F37, F42, F44, F50 | Keep existing checks and the [guarded P0 procedures](linux-validation-handoff-p0-01-to-03.md). Re-run affected cases for each change. |
 | F38–F41, F43, F45–F49 | Ten additional acceptance scenarios mapped below. A simulated result provides partial evidence only. |
 
@@ -31,7 +31,7 @@ See [progress](#progress) for completed checks.
 | Package and dependencies | Change and host regression | Additional acceptance evidence |
 |---|---|---|
 | **P1-01** · B13 · [Kernel port ownership](#p1-01-kernel-port-ownership) | Protect configfs port 1 across disks. Test conflicting and foreign links, partial state, interrupted creation, retries and same-endpoint sharing. | Live sibling I/O and reconnect remain uninterrupted during a rejected change and independent teardown. |
-| **P1-02** · B22, B23, D01, D04 · Inventory publication | Inject failed device reads, creates, spec and status patches, missing-device writes, and failed process inspection. Mark partial publication degraded. Prove placement and grants wait for a complete scan. Correct manager heartbeat expiry and explain that the export count comes from partition status. | Observe API failure and recovery from the deployed reporter. Verify session health independently and confirm a stopped reporter expires. |
+| **P1-02** · B22, B23, D01, D04 · [Inventory publication](#p1-02-inventory-publication) | Inject failed device reads, creates, spec and status patches, missing-device writes, and failed process inspection. Mark partial publication degraded. Prove placement and grants wait for a complete scan. Correct manager heartbeat expiry and explain that the export count comes from partition status. | Observe API failure and recovery from the deployed reporter. Verify session health independently and confirm a stopped reporter expires. |
 | **P1-03** · B17, F47 · Orphan detection · after 02 | Use independent envtest clients. Interrupt create before and after allocation, lose the response, retry and recreate a PVC name. Correlate partition UID, fingerprint, PV handle, attachment and reservation. Report suspected orphans with age and reason. Never reclaim from absence or age alone. | Interrupt the provisioner in the lab. Delayed binding clears the report, true orphans retain data, finalizers and capacity pending review. |
 | **P1-04** · B19–B21, B26 · Provisioning errors | Reject clone and snapshot sources before any write. Preserve actionable failure reasons and distinguish permanent mask conflicts from transient startup faults. Bound total RPC readiness time by caller and startup deadlines. Test cancellation, slow replies, retries and zero backend calls on invalid input. | Verify actual sidecar retry behavior and SPDK startup timing. Existing exports survive a conflicting request. |
 | **P1-05** · B27 · CSI service roles · after 04 | Trace chart commands and sockets. Register identity plus only the selected service. Test both roles over local gRPC, capability discovery, invalid configuration and access to the opposite service. Render both chart variants. | Check registration, probes, provision, attach, publish and teardown with deployed sidecars. |
@@ -74,6 +74,33 @@ The [agent test](../../internal/agent/kernel_port_test.go) confirms that a
 new UID cannot inherit the previous peer mapping. Temporary files cannot
 demonstrate uninterrupted hardware sessions.
 
+## P1-02 inventory publication
+
+**Observed locally at `7e627e3`** — Seven of eight injected failures left
+`NVMeInventoryReady=True`. A failed device list already blocked readiness
+but appeared as a discovery failure. The manager also accepted inventory
+from a previous node generation and could overwrite a concurrent reporter
+update when expiring a heartbeat. P0-01 already distinguished a stopped
+SPDK process from failed inspection.
+
+- The [reporter](../../internal/agent/reporter.go) separates discovery from
+  publication. API failures set `NVMeInventoryReady=False` with reason
+  `NVMePublicationFailed` while preserving source health, ownership and the
+  last complete capacity totals. A complete retry can finish initial device
+  status after an interrupted create.
+- Placement and provider access require current observations. The agent
+  checks again before and after a target grant. Losing readiness during a
+  grant prevents acknowledgment. It does not prove that the target denied
+  access. CSI retries must preserve the attachment owner.
+- The manager uses a resource version when expiring `Ready`. If the node
+  status write itself fails, the old report can remain usable until the
+  heartbeat expires. The [operator guide](../content/using.md#reading-node-health)
+  distinguishes reported partitions from live sessions.
+- Run the [focused checks](../content/local-testing.md#p1-02-inventory-publication)
+  with the [failure fixtures](../../internal/agent/publication_test.go).
+  Deployed API faults, recovery, stopped reporting and independent session
+  and I/O checks require the guarded lab.
+
 ## P2 operations and release evidence
 
 | Package and dependencies | Local work and acceptance checks | Evidence still needed |
@@ -109,5 +136,6 @@ demonstrate uninterrupted hardware sessions.
 
 | Package | Local evidence | Outstanding |
 |---|---|---|
-| P1-01 | First commit after `1d8e038`. Build, lint, host CI, focused race checks and 50 B13 repetitions passed. | Shared listener and sibling I/O in the guarded lab |
-| P1-02–12 and P2-01–06 | Planned | Host, integration and release checks listed above |
+| P1-01 | `7e627e3`. Build, lint, host CI, focused race checks and 50 B13 repetitions passed. | Shared listener and sibling I/O in the guarded lab |
+| P1-02 | First commit after `7e627e3`. Build, lint, host CI, six selected controller specs, focused race checks and ten B22/B23 race repetitions passed. | Deployed publication failure and recovery, heartbeat expiry and live sessions |
+| P1-03–12 and P2-01–06 | Planned | Host, integration and release checks listed above |

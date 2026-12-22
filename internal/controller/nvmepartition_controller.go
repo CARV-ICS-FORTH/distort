@@ -67,11 +67,6 @@ func deviceCanHostPartition(device *storagev1alpha1.NVMeDevice, partition *stora
 	return device.Status.ActiveBackend == "" || device.Status.ActiveBackend == backend
 }
 
-func inventoryIsReady(node *storagev1alpha1.RDMAStorageNode) bool {
-	condition := meta.FindStatusCondition(node.Status.Conditions, storagev1alpha1.NVMeInventoryReadyCondition)
-	return condition != nil && condition.Status == metav1.ConditionTrue
-}
-
 func liveClaimOwnsDevice(
 	ctx context.Context,
 	reader client.Reader,
@@ -114,8 +109,9 @@ func (r *NVMePartitionReconciler) placementCandidates(
 	}
 	readyNodes := make(map[string]struct{}, len(rdmaNodes.Items))
 	for i := range rdmaNodes.Items {
-		if err := rdmahealth.Validate(&rdmaNodes.Items[i], time.Now()); err == nil && inventoryIsReady(&rdmaNodes.Items[i]) {
-			readyNodes[rdmaNodes.Items[i].Spec.NodeName] = struct{}{}
+		node := &rdmaNodes.Items[i]
+		if rdmahealth.ValidateProvider(node, node.Name, time.Now()) == nil {
+			readyNodes[node.Name] = struct{}{}
 		}
 	}
 
@@ -178,7 +174,7 @@ func (r *NVMePartitionReconciler) ready(ctx context.Context, d *storagev1alpha1.
 	if err := r.reader().Get(ctx, client.ObjectKey{Name: d.Spec.NodeName}, &node); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
-	return rdmahealth.Validate(&node, time.Now()) == nil && inventoryIsReady(&node), nil
+	return rdmahealth.ValidateProvider(&node, d.Spec.NodeName, time.Now()) == nil, nil
 }
 
 func (r *NVMePartitionReconciler) admit(ctx context.Context, p *storagev1alpha1.NVMePartition, d *storagev1alpha1.NVMeDevice) (bool, error) {

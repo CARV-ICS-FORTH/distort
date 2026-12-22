@@ -290,7 +290,10 @@ func authorizeTestPlacement(partition *storagev1alpha1.NVMePartition) {
 	})
 }
 
-type recordingHostAccessBackend struct{ hosts []string }
+type recordingHostAccessBackend struct {
+	hosts    []string
+	onAccess func()
+}
 
 func (b *recordingHostAccessBackend) Name() string { return "host-access-test" }
 func (b *recordingHostAccessBackend) SetupDevice(context.Context, plugins.DeviceBinding, map[string]string) error {
@@ -302,6 +305,9 @@ func (b *recordingHostAccessBackend) ExportVolume(context.Context, string, strin
 func (b *recordingHostAccessBackend) UnexportVolume(context.Context, string) error { return nil }
 func (b *recordingHostAccessBackend) ReconcileHostAccess(_ context.Context, _ string, host string) error {
 	b.hosts = append(b.hosts, host)
+	if b.onAccess != nil {
+		b.onAccess()
+	}
 	return nil
 }
 
@@ -887,8 +893,38 @@ func f31Objects() (*storagev1alpha1.NVMePartition, *storagev1alpha1.NVMeVolumeAt
 	return part, a
 }
 
+func checkDegradedGrant(t *testing.T, manager *PartitionManager, part *storagev1alpha1.NVMePartition, during bool) {
+	t.Helper()
+	ctx := t.Context()
+	backend := &recordingHostAccessBackend{}
+	degrade := func() {
+		var node storagev1alpha1.RDMAStorageNode
+		if err := manager.Get(ctx, client.ObjectKey{Name: manager.NodeName}, &node); err != nil {
+			t.Fatal(err)
+		}
+		inventory := meta.FindStatusCondition(node.Status.Conditions, storagev1alpha1.NVMeInventoryReadyCondition)
+		inventory.Status, inventory.Reason = metav1.ConditionFalse, publicationFailedReason
+		if err := manager.Status().Update(ctx, &node); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantCalls := 0
+	if during {
+		backend.onAccess = degrade
+		wantCalls = 1
+	} else {
+		degrade()
+	}
+	err := manager.reconcileAttachmentAccess(ctx, part, backend)
+	current, readErr := manager.attachmentForPartition(ctx, part)
+	if err == nil || readErr != nil || current == nil || current.Status.ObservedAttachmentID != "" || len(backend.hosts) != wantCalls {
+		t.Fatalf("unexpected grant result: %v, %v, %v, %v", err, readErr, current, backend.hosts)
+	}
+}
+
 func TestF30AgentSerializesGrants(t *testing.T) {
-	for _, scenario := range []string{"grant", "terminating", "changed fingerprint", "stale request"} {
+	const duringGrant = "during grant"
+	for _, scenario := range []string{"grant", "terminating", "changed fingerprint", "stale request", "before grant", duringGrant} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			part, a := f31Objects()
@@ -931,6 +967,11 @@ func TestF30AgentSerializesGrants(t *testing.T) {
 			}
 			if err := manager.Create(ctx, a); err != nil {
 				t.Fatal(err)
+			}
+			switch scenario {
+			case "before grant", duringGrant:
+				checkDegradedGrant(t, manager, part, scenario == duringGrant)
+				return
 			}
 			backend := &recordingHostAccessBackend{}
 			err = manager.reconcileAttachmentAccess(ctx, part, backend)

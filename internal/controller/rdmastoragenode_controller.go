@@ -58,7 +58,7 @@ func (r *RDMAStorageNodeReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			ObservedGeneration: node.Generation, Reason: "StaleHeartbeat",
 			Message: "The RDMA reporter heartbeat is stale or outside the allowed clock skew",
 		})
-		if err := r.Status().Patch(ctx, &node, client.MergeFrom(base)); err != nil {
+		if err := r.Status().Patch(ctx, &node, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			logger.Error(err, "Failed to expire RDMAStorageNode readiness", "node", node.Name)
 			return ctrl.Result{}, err
 		}

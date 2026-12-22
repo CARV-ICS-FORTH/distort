@@ -79,7 +79,7 @@ At the core of DISTORT's declarative model are five Custom Resource Definitions 
 1. **`NVMeDevice`:** Represents a discovered physical NVMe storage controller on a worker node, including attributes like serial number, NUMA alignment, and the allocatable capacity of the explicitly managed namespace ID 1 after a small backend-metadata reserve. Placement excludes additional namespaces. Driver changes affect the entire controller, so all namespaces must be dedicated to DISTORT.
 2. **`NVMeDeviceClaim`:** Allows administrators or automated provisioners to reserve specific `NVMeDevice` instances for dedicated workloads.
 3. **`NVMePartition`:** Represents a logical slice of an `NVMeDevice`. It dictates the required capacity and, once scheduled, tracks the NVMe-oF network endpoint details (NQN, Portal IP, Port) required for client connections.
-4. **`RDMAStorageNode`:** Represents a worker node's capability to participate in the storage fabric, providing health status and available network interfaces for RDMA traffic.
+4. **`RDMAStorageNode`:** Records the agent's RDMA endpoint, heartbeat, inventory health and claimed capacity. The manager expires stale readiness. See [reading node health](/using/#reading-node-health).
 5. **`NVMeVolumeAttachment`:** Records a requested node, host NQN and attachment lifetime. The provider reports the observed lifetime and access readiness in status.
 
 ---

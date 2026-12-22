@@ -58,7 +58,7 @@ func TestReporterPublishesNodeInternalIPAndCapacity(t *testing.T) {
 		}},
 	}
 	reporter := newReporterTestClient(t, node)
-	reporter.reportNode(context.Background(), 4*1024*1024, 3*1024*1024, nil)
+	reporter.reportNode(context.Background(), inventoryReport{totalCapacity: 4 * 1024 * 1024, freeCapacity: 3 * 1024 * 1024})
 
 	var actual storagev1alpha1.RDMAStorageNode
 	if err := reporter.Get(context.Background(), types.NamespacedName{Name: "distort-worker-1"}, &actual); err != nil {
@@ -85,7 +85,7 @@ func TestReporterMarksMissingHardwareUnavailableWithoutReleasingItsClaim(t *test
 	}
 	reporter := newReporterTestClient(t, device)
 	reporter.discoverDevices = func() ([]HardwareNVMe, error) { return nil, nil }
-	if _, _, err := reporter.reportDevices(context.Background()); err != nil {
+	if err := reporter.reportDevices(context.Background()).err(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -116,7 +116,7 @@ func TestReporterRefreshesAndReactivatesRediscoveredHardware(t *testing.T) {
 	reporter.discoverDevices = func() ([]HardwareNVMe, error) {
 		return []HardwareNVMe{{Name: "nvme2", PCIAddress: updatedTestPCI, SerialNumber: "SERIAL-1", Model: "new-model", TotalBytes: 2 << 30, NUMANode: 1}}, nil
 	}
-	if _, _, err := reporter.reportDevices(context.Background()); err != nil {
+	if err := reporter.reportDevices(context.Background()).err(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -147,7 +147,7 @@ func TestReporterDoesNotMarkHardwareMissingWhenDiscoveryFails(t *testing.T) {
 	}
 	reporter := newReporterTestClient(t, device)
 	reporter.discoverDevices = func() ([]HardwareNVMe, error) { return nil, errors.New("temporary discovery failure") }
-	if _, _, err := reporter.reportDevices(context.Background()); err == nil {
+	if err := reporter.reportDevices(context.Background()).err(); err == nil {
 		t.Fatal("reportDevices did not return its discovery failure")
 	}
 
@@ -163,7 +163,7 @@ func TestReporterDoesNotMarkHardwareMissingWhenDiscoveryFails(t *testing.T) {
 func TestReporterPostponesNodeUntilInitialRDMADiscoverySucceeds(t *testing.T) {
 	reporter := newReporterTestClient(t)
 	reporter.discoverRDMA = func() (RDMAEndpoint, error) { return RDMAEndpoint{}, errors.New("no RDMA interface") }
-	reporter.reportNode(context.Background(), 0, 0, errors.New("inventory unavailable"))
+	reporter.reportNode(context.Background(), inventoryReport{discoveryErr: errors.New("inventory unavailable")})
 
 	var actual storagev1alpha1.RDMAStorageNode
 	err := reporter.Get(context.Background(), types.NamespacedName{Name: "distort-worker-1"}, &actual)
@@ -174,7 +174,7 @@ func TestReporterPostponesNodeUntilInitialRDMADiscoverySucceeds(t *testing.T) {
 	reporter.discoverRDMA = func() (RDMAEndpoint, error) {
 		return RDMAEndpoint{Interface: "rdma0", IP: "192.168.56.11", Transport: storagev1alpha1.RDMATransportRoCEv2}, nil
 	}
-	reporter.reportNode(context.Background(), 0, 0, nil)
+	reporter.reportNode(context.Background(), inventoryReport{})
 	if err := reporter.Get(context.Background(), types.NamespacedName{Name: "distort-worker-1"}, &actual); err != nil {
 		t.Fatalf("successful rediscovery did not create RDMAStorageNode: %v", err)
 	}
@@ -196,8 +196,18 @@ func TestReporterCountsActiveExports(t *testing.T) {
 		},
 		Status: storagev1alpha1.NVMePartitionStatus{State: storagev1alpha1.NVMePartitionStateExported},
 	}
-	reporter := newReporterTestClient(t, node, partition)
-	reporter.reportNode(context.Background(), 1024, 512, nil)
+	partition.Status.Conditions = []metav1.Condition{{
+		Type: partitionProvisioningCondition, Status: metav1.ConditionFalse, Reason: "ExportUnverified",
+	}}
+	other := partition.DeepCopy()
+	other.Name, other.Spec.NodeName = "remote-volume", "another-node"
+	deleting := partition.DeepCopy()
+	now := metav1.Now()
+	deleting.Name, deleting.DeletionTimestamp, deleting.Finalizers = "deleting-volume", &now, []string{"test.distort.io/hold"}
+	pending := partition.DeepCopy()
+	pending.Name, pending.Status.State = "pending-volume", storagev1alpha1.NVMePartitionStatePending
+	reporter := newReporterTestClient(t, node, partition, other, deleting, pending)
+	reporter.reportNode(context.Background(), inventoryReport{totalCapacity: 1024, freeCapacity: 512})
 
 	var actual storagev1alpha1.RDMAStorageNode
 	if err := reporter.Get(context.Background(), types.NamespacedName{Name: "distort-worker-1"}, &actual); err != nil {
@@ -335,7 +345,7 @@ func TestF29ReporterRejectsAmbiguousHardware(t *testing.T) {
 					{Name: "nvme1", SerialNumber: test.serial, PCIAddress: test.pci, TotalBytes: 1 << 30},
 				}, nil
 			}
-			if _, _, err := r.reportDevices(t.Context()); err == nil {
+			if err := r.reportDevices(t.Context()).err(); err == nil {
 				t.Fatal("ambiguous device inventory reported healthy")
 			}
 			var devices storagev1alpha1.NVMeDeviceList
@@ -360,7 +370,7 @@ func TestF29CollisionDisablesPreviouslyClaimedController(t *testing.T) {
 			{Name: "nvme1", SerialNumber: serial, PCIAddress: updatedTestPCI, TotalBytes: 1 << 30},
 		}, nil
 	}
-	if _, _, err := r.reportDevices(t.Context()); err == nil {
+	if err := r.reportDevices(t.Context()).err(); err == nil {
 		t.Fatal("missing collision")
 	}
 	var got storagev1alpha1.NVMeDevice

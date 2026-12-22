@@ -84,9 +84,10 @@ func main() {
 	}
 
 	reporter := &agent.Reporter{
-		Client:   mgr.GetClient(),
-		NodeName: nodeName,
-		Interval: 30 * time.Second, // run every 30s
+		APIReader: mgr.GetAPIReader(),
+		Client:    mgr.GetClient(),
+		NodeName:  nodeName,
+		Interval:  30 * time.Second, // run every 30s
 	}
 	if err := mgr.Add(reporter); err != nil {
 		setupLog.Error(err, "Unable to set up hardware reporter")

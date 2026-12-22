@@ -195,11 +195,11 @@ var _ = Describe("NVMePartition placement", func() {
 			Expect(k8sClient.Create(ctx, &rdmaNode)).To(Succeed())
 			rdmaNode.Status.LastHeartbeatTime = metav1.NewTime(time.Now())
 			meta.SetStatusCondition(&rdmaNode.Status.Conditions, metav1.Condition{
-				Type: rdmahealth.ReadyCondition, Status: metav1.ConditionTrue, Reason: "TestReady", Message: "Test RDMA endpoint is ready",
+				Type: rdmahealth.ReadyCondition, Status: metav1.ConditionTrue, ObservedGeneration: rdmaNode.Generation, Reason: "TestReady", Message: "Test RDMA endpoint is ready",
 			})
 			meta.SetStatusCondition(&rdmaNode.Status.Conditions, metav1.Condition{
 				Type: storagev1alpha1.NVMeInventoryReadyCondition, Status: metav1.ConditionTrue,
-				Reason: "TestInventoryReady", Message: "Test NVMe inventory is fresh",
+				ObservedGeneration: rdmaNode.Generation, Reason: "TestInventoryReady", Message: "Test NVMe inventory is fresh",
 			})
 			Expect(k8sClient.Status().Update(ctx, &rdmaNode)).To(Succeed())
 		}
@@ -440,6 +440,45 @@ var _ = Describe("NVMePartition placement", func() {
 		var actual storagev1alpha1.NVMePartition
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "placement-request", Namespace: namespace}, &actual)).To(Succeed())
 		Expect(actual.Spec.NodeName).To(BeEmpty())
+	})
+
+	It("waits for a complete current inventory before reserving space", Label("B22"), func() {
+		createDevice("publication-disk", "publication-node", "serial-publication", "10Gi", "", storagev1alpha1.NVMeDeviceStateClaimed)
+		createPartition("placement-request", "1Gi", "spdk")
+		var node storagev1alpha1.RDMAStorageNode
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "publication-node"}, &node)).To(Succeed())
+		checkPlacement := func(allowed bool) {
+			GinkgoHelper()
+			Expect(k8sClient.Status().Update(ctx, &node)).To(Succeed())
+			result, err := reconcilePartition("placement-request")
+			Expect(err).NotTo(HaveOccurred())
+			var part storagev1alpha1.NVMePartition
+			var disk storagev1alpha1.NVMeDevice
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "placement-request", Namespace: namespace}, &part)).To(Succeed())
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "publication-disk"}, &disk)).To(Succeed())
+			if allowed {
+				Expect(part.Spec.NodeName).To(Equal(node.Name))
+				Expect(disk.Status.Reservations).To(HaveLen(1))
+				return
+			}
+			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			Expect(part.Spec.NodeName).To(BeEmpty())
+			Expect(part.Status.ReservationIntent).To(BeNil())
+			Expect(disk.Status.Reservations).To(BeEmpty())
+		}
+		inventory := meta.FindStatusCondition(node.Status.Conditions, storagev1alpha1.NVMeInventoryReadyCondition)
+		inventory.Status, inventory.Reason = metav1.ConditionFalse, "NVMePublicationFailed"
+		checkPlacement(false)
+
+		node.Spec.LinkSpeed = "100Gbps"
+		Expect(k8sClient.Update(ctx, &node)).To(Succeed())
+		meta.FindStatusCondition(node.Status.Conditions, rdmahealth.ReadyCondition).ObservedGeneration = node.Generation
+		inventory = meta.FindStatusCondition(node.Status.Conditions, storagev1alpha1.NVMeInventoryReadyCondition)
+		inventory.Status, inventory.Reason = metav1.ConditionTrue, "TestInventoryReady"
+		Expect(inventory.ObservedGeneration).To(BeNumerically("<", node.Generation))
+		checkPlacement(false)
+		meta.FindStatusCondition(node.Status.Conditions, storagev1alpha1.NVMeInventoryReadyCondition).ObservedGeneration = node.Generation
+		checkPlacement(true)
 	})
 
 	It("does not trust a device whose referenced live claim is inactive", func() {

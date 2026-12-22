@@ -22,6 +22,7 @@ import (
 // Reporter handles hardware discovery and submitting RDMAStorageNode + NVMeDevice CRs.
 type Reporter struct {
 	client.Client
+	APIReader       client.Reader
 	NodeName        string
 	Interval        time.Duration
 	discoverDevices func() ([]HardwareNVMe, error)
@@ -29,6 +30,7 @@ type Reporter struct {
 }
 
 const (
+	publicationFailedReason       = "NVMePublicationFailed"
 	hardwareAvailableCondition    = "HardwareAvailable"
 	kernelDiscoveryReadyCondition = "KernelNVMeDiscoveryReady"
 	spdkDiscoveryReadyCondition   = "SPDKNVMeDiscoveryReady"
@@ -105,17 +107,34 @@ func (r *Reporter) Start(ctx context.Context) error {
 	}
 }
 
-func (r *Reporter) report(ctx context.Context) {
-	totalCap, freeCap, inventoryErr := r.reportDevices(ctx)
-	r.reportNode(ctx, totalCap, freeCap, inventoryErr)
+// Keep discovery and publication separate. An API error can make the
+// inventory unusable even when both hardware sources are healthy.
+type inventoryReport struct {
+	totalCapacity, freeCapacity  int64
+	discoveryErr, publicationErr error
 }
 
-func (r *Reporter) reportNode(ctx context.Context, totalCapacity, freeCapacity int64, inventoryErr error) {
+func (inv inventoryReport) err() error {
+	return errors.Join(inv.discoveryErr, inv.publicationErr)
+}
+
+func (r *Reporter) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func (r *Reporter) report(ctx context.Context) {
+	r.reportNode(ctx, r.reportDevices(ctx))
+}
+
+func (r *Reporter) reportNode(ctx context.Context, inv inventoryReport) {
 	logger := log.FromContext(ctx)
 	endpoint, discoveryErr := r.discoverRDMAEndpoint()
 
 	nodeCR := &storagev1alpha1.RDMAStorageNode{}
-	err := r.Get(ctx, types.NamespacedName{Name: r.NodeName}, nodeCR)
+	err := r.reader().Get(ctx, types.NamespacedName{Name: r.NodeName}, nodeCR)
 	exists := err == nil
 	if client.IgnoreNotFound(err) != nil {
 		logger.Error(err, "Failed to fetch RDMAStorageNode")
@@ -144,27 +163,32 @@ func (r *Reporter) reportNode(ctx context.Context, totalCapacity, freeCapacity i
 		nodeCR.Spec.RDMAIP = endpoint.IP
 		nodeCR.Spec.Transport = endpoint.Transport
 		nodeCR.Spec.LinkSpeed = endpoint.LinkSpeed
-		if err := r.Patch(ctx, nodeCR, client.MergeFrom(base)); err != nil {
+		if err := r.Patch(ctx, nodeCR, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			logger.Error(err, "Failed to update RDMAStorageNode Spec")
 			return
 		}
 	}
 
 	base := nodeCR.DeepCopy()
-	nodeCR.Status.TotalCapacity = *resource.NewQuantity(totalCapacity, resource.BinarySI)
-	nodeCR.Status.FreeCapacity = *resource.NewQuantity(freeCapacity, resource.BinarySI)
 	var partitions storagev1alpha1.NVMePartitionList
-	if err := r.List(ctx, &partitions); err != nil {
-		logger.Error(err, "Failed to count active NVMe exports")
-		return
-	}
-	nodeCR.Status.ActiveExports = 0
-	for i := range partitions.Items {
-		if partitions.Items[i].Spec.NodeName == r.NodeName &&
-			partitions.Items[i].Status.State == storagev1alpha1.NVMePartitionStateExported &&
-			partitions.Items[i].DeletionTimestamp.IsZero() {
-			nodeCR.Status.ActiveExports++
+	if err := r.reader().List(ctx, &partitions); err != nil {
+		inv.publicationErr = errors.Join(inv.publicationErr, fmt.Errorf("list NVMePartitions for export count: %w", err))
+	} else {
+		nodeCR.Status.ActiveExports = 0
+		for i := range partitions.Items {
+			part := &partitions.Items[i]
+			if part.Spec.NodeName == r.NodeName && part.Status.State == storagev1alpha1.NVMePartitionStateExported &&
+				part.DeletionTimestamp.IsZero() {
+				nodeCR.Status.ActiveExports++
+			}
 		}
+	}
+	// Partial totals would make an API failure look like lost capacity.
+	if inv.err() == nil {
+		nodeCR.Status.TotalCapacity = *resource.NewQuantity(inv.totalCapacity, resource.BinarySI)
+		nodeCR.Status.FreeCapacity = *resource.NewQuantity(inv.freeCapacity, resource.BinarySI)
+	} else if inv.publicationErr != nil {
+		logger.Error(inv.publicationErr, "Failed to publish complete NVMe inventory", "node", r.NodeName)
 	}
 	nodeCR.Status.LastHeartbeatTime = metav1.Now()
 	condition := metav1.Condition{
@@ -174,21 +198,22 @@ func (r *Reporter) reportNode(ctx context.Context, totalCapacity, freeCapacity i
 	if discoveryErr != nil {
 		condition.Status = metav1.ConditionFalse
 		condition.Reason = "RDMAEndpointUnavailable"
-		condition.Message = discoveryErr.Error()
+		condition.Message = boundedMessage(discoveryErr.Error())
 	}
 	meta.SetStatusCondition(&nodeCR.Status.Conditions, condition)
-	r.setInventoryConditions(nodeCR, inventoryErr)
-	err = r.Status().Patch(ctx, nodeCR, client.MergeFrom(base))
+	r.setInventoryConditions(nodeCR, inv)
+	err = r.Status().Patch(ctx, nodeCR, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 	if err != nil {
 		logger.Error(err, "Failed to report RDMAStorageNode")
 	}
 }
 
-func (r *Reporter) setInventoryConditions(node *storagev1alpha1.RDMAStorageNode, discoveryErr error) {
+func (r *Reporter) setInventoryConditions(node *storagev1alpha1.RDMAStorageNode, inv inventoryReport) {
+	discoveryErr := inv.discoveryErr
 	aggregate := metav1.Condition{
 		Type: storagev1alpha1.NVMeInventoryReadyCondition, Status: metav1.ConditionTrue,
 		ObservedGeneration: node.Generation, Reason: "NVMeDiscoverySucceeded",
-		Message: "Kernel and SPDK NVMe inventory sources completed successfully",
+		Message: "Kernel and SPDK discovery and inventory publication completed successfully",
 	}
 	kernel := metav1.Condition{
 		Type: kernelDiscoveryReadyCondition, Status: metav1.ConditionTrue,
@@ -223,131 +248,68 @@ func (r *Reporter) setInventoryConditions(node *storagev1alpha1.RDMAStorageNode,
 			}
 		}
 	}
-	meta.SetStatusCondition(&node.Status.Conditions, aggregate)
-	meta.SetStatusCondition(&node.Status.Conditions, kernel)
-	meta.SetStatusCondition(&node.Status.Conditions, spdk)
+	if inv.publicationErr != nil {
+		aggregate.Status = metav1.ConditionFalse
+		aggregate.Reason = publicationFailedReason
+		aggregate.Message = errors.Join(inv.publicationErr, discoveryErr).Error()
+	}
+	// A large inventory can produce many failures. Oversized condition
+	// messages would make the API reject the degradation report itself.
+	for _, c := range []*metav1.Condition{&aggregate, &kernel, &spdk} {
+		c.Message = boundedMessage(c.Message)
+		meta.SetStatusCondition(&node.Status.Conditions, *c)
+	}
 }
 
-func (r *Reporter) reportDevices(ctx context.Context) (int64, int64, error) {
-	logger := log.FromContext(ctx)
-	var nodeTotalCap, nodeFreeCap int64
-
-	devices, discoveryErr := r.discoverNVMe()
-	if discoveryErr != nil {
-		logger.Error(discoveryErr, "NVMe inventory discovery is degraded")
+func boundedMessage(message string) string {
+	const limit = 4096
+	if len(message) <= limit {
+		return message
 	}
+	return strings.ToValidUTF8(message[:limit-3], "") + "..."
+}
+
+func (r *Reporter) reportDevices(ctx context.Context) inventoryReport {
+	logger := log.FromContext(ctx)
+	devices, discoveryErr := r.discoverNVMe()
+	inv := inventoryReport{discoveryErr: discoveryErr}
 
 	seen := make(map[string]struct{}, len(devices))
 	for _, d := range devices {
 		if err := validateHardwareNVMe(d); err != nil {
-			discoveryErr = errors.Join(discoveryErr, fmt.Errorf("validate discovered NVMe device %q: %w", d.Name, err))
-			logger.Error(err, "Ignoring NVMe device with unsafe metadata", "device", d.Name)
+			inv.discoveryErr = errors.Join(inv.discoveryErr, fmt.Errorf("validate discovered NVMe device %q: %w", d.Name, err))
 			continue
 		}
-		deviceName, err := deviceObjectName(r.NodeName, d.SerialNumber)
+		name, err := deviceObjectName(r.NodeName, d.SerialNumber)
 		if err != nil {
-			discoveryErr = errors.Join(discoveryErr, err)
-			logger.Error(err, "Unable to derive NVMeDevice object name", "device", d.Name)
+			inv.discoveryErr = errors.Join(inv.discoveryErr, err)
 			continue
 		}
-		seen[deviceName] = struct{}{}
-
-		devCR := &storagev1alpha1.NVMeDevice{}
-		err = r.Get(ctx, types.NamespacedName{Name: deviceName}, devCR)
-
-		exists := err == nil
-		if client.IgnoreNotFound(err) != nil {
-			logger.Error(err, "Failed to get NVMeDevice", "device", deviceName)
+		seen[name] = struct{}{}
+		dev, err := r.publishDevice(ctx, name, d)
+		if err != nil {
+			inv.publicationErr = errors.Join(inv.publicationErr, fmt.Errorf("publish NVMeDevice %s: %w", name, err))
 			continue
 		}
-
-		var devTotal, devFree int64
-
-		if !exists {
-			devCR.Name = deviceName
-			devCR.Spec = storagev1alpha1.NVMeDeviceSpec{
-				NodeName:      r.NodeName,
-				PCIAddress:    strings.ToLower(strings.TrimSpace(d.PCIAddress)),
-				SerialNumber:  d.SerialNumber,
-				Model:         d.Model,
-				TotalCapacity: *resource.NewQuantity(d.TotalBytes, resource.BinarySI),
-				NUMANode:      d.NUMANode,
-			}
-
-			if err := r.Create(ctx, devCR); err != nil {
-				logger.Error(err, "Failed to create NVMeDevice", "device", deviceName)
-				continue
-			}
-			logger.Info("Discovered new NVMe device", "device", deviceName, "serial", d.SerialNumber)
-
-			// Use the create response's resource version. A concurrent claim
-			// must win over initialization based on an unclaimed device.
-			base := devCR.DeepCopy()
-			devCR.Status.State = storagev1alpha1.NVMeDeviceStateAvailable
-			devCR.Status.FreeCapacity = devCR.Spec.TotalCapacity
-			meta.SetStatusCondition(&devCR.Status.Conditions, metav1.Condition{
-				Type: hardwareAvailableCondition, Status: metav1.ConditionTrue,
-				ObservedGeneration: devCR.Generation, Reason: "DeviceDiscovered",
-				Message: "The reporting agent discovered the NVMe device",
-			})
-			if err := r.Status().Patch(ctx, devCR, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
-				logger.Error(err, "Failed to update NVMeDevice status", "device", deviceName)
-				continue
-			}
-
-			devTotal = d.TotalBytes
-			devFree = d.TotalBytes
-		} else {
-			if devCR.Spec.NodeName != r.NodeName || devCR.Spec.SerialNumber != d.SerialNumber {
-				discoveryErr = errors.Join(discoveryErr, fmt.Errorf("refusing to overwrite conflicting NVMeDevice %s", deviceName))
-				continue
-			}
-			specBase := devCR.DeepCopy()
-			devCR.Spec.NodeName = r.NodeName
-			devCR.Spec.PCIAddress = strings.ToLower(strings.TrimSpace(d.PCIAddress))
-			devCR.Spec.SerialNumber = d.SerialNumber
-			devCR.Spec.Model = d.Model
-			devCR.Spec.TotalCapacity = *resource.NewQuantity(d.TotalBytes, resource.BinarySI)
-			devCR.Spec.NUMANode = d.NUMANode
-			if err := r.Patch(ctx, devCR, client.MergeFromWithOptions(specBase, client.MergeFromWithOptimisticLock{})); err != nil {
-				logger.Error(err, "Failed to refresh NVMeDevice spec", "device", deviceName)
-				continue
-			}
-			statusBase := devCR.DeepCopy()
-			if devCR.Status.State == storagev1alpha1.NVMeDeviceStateUnavailable {
-				if devCR.Status.ClaimRef == nil {
-					devCR.Status.State = storagev1alpha1.NVMeDeviceStateAvailable
-				} else {
-					devCR.Status.State = storagev1alpha1.NVMeDeviceStateClaimed
-				}
-			}
-			meta.SetStatusCondition(&devCR.Status.Conditions, metav1.Condition{
-				Type: hardwareAvailableCondition, Status: metav1.ConditionTrue,
-				ObservedGeneration: devCR.Generation, Reason: "DeviceDiscovered",
-				Message: "The reporting agent discovered the NVMe device",
-			})
-			if err := r.Status().Patch(ctx, devCR, client.MergeFromWithOptions(statusBase, client.MergeFromWithOptimisticLock{})); err != nil {
-				logger.Error(err, "Failed to mark NVMeDevice available", "device", deviceName)
-				continue
-			}
-			devTotal = d.TotalBytes
-			devFree = devCR.Status.FreeCapacity.Value()
-		}
-
-		if devCR.Status.State == storagev1alpha1.NVMeDeviceStateClaimed {
-			nodeTotalCap += devTotal
-			nodeFreeCap += devFree
+		if dev.Status.State == storagev1alpha1.NVMeDeviceStateClaimed {
+			inv.totalCapacity += d.TotalBytes
+			inv.freeCapacity += dev.Status.FreeCapacity.Value()
 		}
 	}
 
-	var reported storagev1alpha1.NVMeDeviceList
-	if err := r.List(ctx, &reported); err != nil {
-		logger.Error(err, "Failed to list reported NVMeDevices")
-		return nodeTotalCap, nodeFreeCap, errors.Join(discoveryErr, err)
+	if inv.discoveryErr != nil {
+		logger.Error(inv.discoveryErr, "NVMe inventory discovery is degraded")
 	}
+	// Do not infer absence from an incomplete scan or a failed publication.
+	// Positive evidence of an identity collision still quarantines that device.
 	var collisions *ambiguousInventory
-	if discoveryErr != nil && !errors.As(discoveryErr, &collisions) {
-		return nodeTotalCap, nodeFreeCap, discoveryErr
+	if inv.err() != nil && !errors.As(inv.discoveryErr, &collisions) {
+		return inv
+	}
+	var reported storagev1alpha1.NVMeDeviceList
+	if err := r.reader().List(ctx, &reported); err != nil {
+		inv.publicationErr = errors.Join(inv.publicationErr, fmt.Errorf("list NVMeDevices: %w", err))
+		return inv
 	}
 	for i := range reported.Items {
 		dev := &reported.Items[i]
@@ -371,9 +333,62 @@ func (r *Reporter) reportDevices(ctx context.Context) (int64, int64, error) {
 			ObservedGeneration: dev.Generation, Reason: reason, Message: message,
 		})
 		if err := r.Status().Patch(ctx, dev, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
-			logger.Error(err, "Failed to mark NVMeDevice unavailable", "device", dev.Name)
+			inv.publicationErr = errors.Join(inv.publicationErr, fmt.Errorf("mark NVMeDevice %s unavailable: %w", dev.Name, err))
 		}
 	}
 
-	return nodeTotalCap, nodeFreeCap, discoveryErr
+	return inv
+}
+
+// Publish the spec and status against the exact versions observed. A retry
+// after a lost initial status write must preserve any intervening claim.
+func (r *Reporter) publishDevice(ctx context.Context, name string, d HardwareNVMe) (*storagev1alpha1.NVMeDevice, error) {
+	spec := storagev1alpha1.NVMeDeviceSpec{
+		NodeName: r.NodeName, PCIAddress: strings.ToLower(strings.TrimSpace(d.PCIAddress)),
+		SerialNumber: d.SerialNumber, Model: d.Model, NUMANode: d.NUMANode,
+		TotalCapacity: *resource.NewQuantity(d.TotalBytes, resource.BinarySI),
+	}
+	dev := &storagev1alpha1.NVMeDevice{}
+	err := r.reader().Get(ctx, client.ObjectKey{Name: name}, dev)
+	switch {
+	case client.IgnoreNotFound(err) != nil:
+		return nil, fmt.Errorf("read device: %w", err)
+	case err != nil:
+		dev.Name, dev.Spec = name, spec
+		if err := r.Create(ctx, dev); err != nil {
+			return nil, fmt.Errorf("create device: %w", err)
+		}
+		log.FromContext(ctx).Info("Discovered new NVMe device", "device", name, "serial", d.SerialNumber)
+	default:
+		if dev.Spec.NodeName != r.NodeName || dev.Spec.SerialNumber != d.SerialNumber || !dev.DeletionTimestamp.IsZero() {
+			return nil, fmt.Errorf("conflicting or terminating NVMeDevice")
+		}
+		base := dev.DeepCopy()
+		dev.Spec = spec
+		if err := r.Patch(ctx, dev, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return nil, fmt.Errorf("refresh spec: %w", err)
+		}
+	}
+
+	base := dev.DeepCopy()
+	status := &dev.Status
+	if status.State == "" || status.State == storagev1alpha1.NVMeDeviceStateUnavailable {
+		status.State = storagev1alpha1.NVMeDeviceStateAvailable
+		if status.ClaimRef != nil {
+			status.State = storagev1alpha1.NVMeDeviceStateClaimed
+		}
+	}
+	if status.State == storagev1alpha1.NVMeDeviceStateAvailable && status.ClaimRef == nil &&
+		len(status.Reservations) == 0 && status.ActiveBackend == "" && status.SPDKBindingFingerprint == "" &&
+		meta.FindStatusCondition(status.Conditions, hardwareAvailableCondition) == nil && status.FreeCapacity.IsZero() {
+		status.FreeCapacity = dev.Spec.TotalCapacity.DeepCopy()
+	}
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type: hardwareAvailableCondition, Status: metav1.ConditionTrue, ObservedGeneration: dev.Generation,
+		Reason: "DeviceDiscovered", Message: "The reporting agent discovered the NVMe device",
+	})
+	if err := r.Status().Patch(ctx, dev, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return nil, fmt.Errorf("publish availability: %w", err)
+	}
+	return dev, nil
 }

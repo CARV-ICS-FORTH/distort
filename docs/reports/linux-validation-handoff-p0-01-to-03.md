@@ -6,8 +6,9 @@
 - **Host-only validation** starts at [section 2](#2-run-native-checks-on-amd64-linux). The focused race run and 19 selected controller specs passed without a cluster.
 - **Hardware sign-off** remains open for all eleven packages. Sections 3–5 require the guarded disposable lab. Use a clean candidate containing P0-11 and record the actual commit and image ID. Check the target CPU compatibility issue under P0-04 first.
 
-For work after P0, use the [P1 and P2 plan](p1-p2-remediation-plan.md)
-and the [B13 host and lab procedures](../content/local-testing.md#p1-01-kernel-port-ownership).
+For work after P0, use the [P1 and P2 plan](p1-p2-remediation-plan.md),
+the [B13 host and lab procedures](../content/local-testing.md#p1-01-kernel-port-ownership)
+and the [B22 and B23 checks](../content/local-testing.md#p1-02-inventory-publication).
 The selections below cover P0.
 
 ## Local validation record

@@ -80,6 +80,12 @@ uses the `TestB13` host tests for listener conflicts, concurrent creation,
 unknown owners and sibling preservation. The separate [guarded B13
 checks](/local-testing/#guarded-b13-checks) require live session and I/O evidence.
 
+[P1-02 inventory publication](/local-testing/#p1-02-inventory-publication)
+covers API failures, process inspection, placement and host grants. The
+controller tests use an isolated API server to exercise heartbeat expiry
+and concurrent reporter updates. Verification of the deployed reporter
+and live sessions remains [open](/local-testing/#guarded-inventory-checks).
+
 ## Reproducing a known finding
 
 Use the test's actual selector. The host cases above run in the normal
@@ -160,7 +166,7 @@ for the expanded failure cases and pending reruns on the candidate build.
 | F13 (resolved) | Missing hardware requeues and active claims follow device movement | Envtest |
 | F14 (resolved) | Deleting an old claim cannot release a replacement claim's device | Envtest |
 | F15 (resolved) | Exact allow/exclude semantics, mounted devices, failed mount inspection, and the explicit unsafe override | Agent fake-sysfs unit |
-| F16 (resolved) | Live RDMA interface/IP/transport discovery, fresh readiness, no loopback fallback, and active export count | Agent/controller unit + Vagrant smoke |
+| F16 (resolved) | Live RDMA interface/IP/transport discovery, fresh readiness, no loopback fallback, and count of assigned partitions marked Exported | Agent/controller unit + Vagrant smoke |
 | F17 (resolved) | Bounded RPC and exact export health checks; SPDK process crash restores the exported target | Plugin/agent unit + Vagrant recovery E2E |
 | F18 (resolved) | Separate chart identities plus required/forbidden permission matrix | Repository contract + E2E RBAC |
 | F19 (resolved) | Permanent plugin errors become terminal rather than hot-looping | Agent unit |
@@ -187,7 +193,7 @@ The green suite also verifies:
 - Filesystem alias resolution, blank-device formatting, filesystem preservation, and mismatch refusal.
 - Controller placement selection, backend compatibility, insufficient capacity, capacity subtraction, and oversubscription clamping.
 - Claim finalizer behavior and deletion when hardware is already absent.
-- Reporter-owned RDMA node objects remain unchanged by the passive manager reconciler.
+- The reporter owns the RDMA endpoint and heartbeat. The manager expires stale or materially future readiness and preserves concurrent reports.
 - CSI defaulting, backend-option filtering, stable compatible retries, identity capabilities, and mandatory request fields.
 - Required chart/CRD artifacts and E2E package compilation.
 

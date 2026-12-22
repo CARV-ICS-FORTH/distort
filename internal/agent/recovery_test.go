@@ -190,6 +190,18 @@ func TestF44RecoverAcknowledgedWrites(t *testing.T) {
 					receipts[string(record)] = sha256.Sum256(record)
 				}
 			}
+			var node storage.RDMAStorageNode
+			must(p.Get(ctx, client.ObjectKey{Name: p.NodeName}, &node))
+			inventory := meta.FindStatusCondition(node.Status.Conditions, storage.NVMeInventoryReadyCondition)
+			inventory.Status, inventory.Reason = metav1.ConditionFalse, publicationFailedReason
+			must(p.Status().Update(ctx, &node))
+			reconcileBoth(false)
+			if len(target.hosts) != 0 {
+				t.Fatal("granted host access during a partial inventory publication")
+			}
+			inventory = meta.FindStatusCondition(node.Status.Conditions, storage.NVMeInventoryReadyCondition)
+			inventory.Status, inventory.Reason = metav1.ConditionTrue, "Verified"
+			must(p.Status().Update(ctx, &node))
 			reconcileBoth(true)
 			syncRecords(1)
 			target.offline = true
@@ -198,7 +210,6 @@ func TestF44RecoverAcknowledgedWrites(t *testing.T) {
 			target.hosts = map[string]string{}
 			reconcileBoth(true)
 			syncRecords(2)
-			var node storage.RDMAStorageNode
 			must(p.Get(ctx, client.ObjectKey{Name: p.NodeName}, &node))
 			ready := meta.FindStatusCondition(node.Status.Conditions, rdmahealth.ReadyCondition)
 			ready.Status = metav1.ConditionFalse

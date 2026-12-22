@@ -168,11 +168,29 @@ kubectl get rdmastoragenodes
 kubectl get rdmastoragenode <node-name> -o yaml
 ```
 
-The reported transport, link speed, IP address, active-export count, `Ready`
-condition, and `lastHeartbeatTime` come from the node's live RDMA state.
-Placement waits when no endpoint is ready or when its heartbeat is older than
-45 seconds; DISTORT does not substitute a Kubernetes InternalIP or loopback
-address.
+#### Reading node health
+
+The agent reports the RDMA address, transport, link speed and endpoint
+`Ready` condition every 30 seconds. Placement and new grants require both
+`Ready=True` and `NVMeInventoryReady=True` for the current generation.
+Readers reject a missing heartbeat, one older than 45 seconds or one more
+than five seconds in the future. The manager marks expired readiness
+`StaleHeartbeat`. DISTORT never substitutes a Kubernetes InternalIP or
+loopback address.
+
+On builds with P1-02, `NVMePublicationFailed` means the reporter could not
+complete the API updates or reads. Check the condition message and agent
+logs. For `NVMeDiscoveryDegraded`, inspect the kernel and SPDK discovery
+conditions. The last complete capacity totals can remain visible during
+either failure. If even node status writes fail, the old report can remain
+usable until the heartbeat expires. Wait for a complete fresh report before
+retrying placement.
+
+The `Exports` column (`status.activeExports`) counts non-deleting
+`NVMePartition` objects assigned to the node and marked `Exported` at the
+last successful list. A partition can still count during a target outage.
+Check partition and attachment readiness, inspect the target and consumer
+session, and verify workload I/O independently.
 
 ### Step 2: Allocate Drives via `NVMeDeviceClaim`
 

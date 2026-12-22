@@ -79,6 +79,11 @@ cover refusal and recovery. [Live sibling continuity](/local-testing/#guarded-b1
 remains open. Review [kernel listener conflicts](/using/#kernel-listener-conflicts)
 before upgrading.
 
+P1-02 blocks new placement and grant acknowledgment when inventory
+publication fails. The [node health guide](/using/#reading-node-health)
+explains heartbeat expiry and the partition count. Deployed reporter
+recovery and live session checks remain [open](/local-testing/#guarded-inventory-checks).
+
 ## Open hardware validation
 
 ### F25 and F36 two-node takeover verification

@@ -36,7 +36,7 @@ func verifiedExport(generation int64) []metav1.Condition {
 }
 
 func TestF44ProviderOutage(t *testing.T) {
-	for _, fault := range []string{"provider offline", "agent stalled", "link lost", "inventory unavailable", "portal changed", "target unverified", "missing verification", "old inventory", "claim unverified"} {
+	for _, fault := range []string{"provider offline", "agent stalled", "link lost", "inventory unavailable", "publication failed", "portal changed", "target unverified", "missing verification", "old inventory", "claim unverified"} {
 		t.Run(fault, func(t *testing.T) {
 			ctx := t.Context()
 			cs, c := newControllerTestServer(t)
@@ -73,6 +73,10 @@ func TestF44ProviderOutage(t *testing.T) {
 				must(c.Status().Update(ctx, &provider))
 			case "link lost":
 				provider.Status.Conditions[0].Status = metav1.ConditionFalse
+				must(c.Status().Update(ctx, &provider))
+			case "publication failed":
+				provider.Status.Conditions[1].Status = metav1.ConditionFalse
+				provider.Status.Conditions[1].Reason = "NVMePublicationFailed"
 				must(c.Status().Update(ctx, &provider))
 			case "inventory unavailable":
 				provider.Status.Conditions = provider.Status.Conditions[:1]

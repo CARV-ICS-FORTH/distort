@@ -619,16 +619,17 @@ finalizer keeps the object present through [verified target revocation](#38-cont
 - aggregate total and free capacity;
 - number of exports.
 
-The agent discovers an active RDMA port and its interface address, publishes its
-transport and link speed, reports aggregate claimed-device capacity, counts
-currently exported partitions, and refreshes `lastHeartbeatTime` with a `Ready`
-condition. Independent kernel and SPDK discovery conditions feed an aggregate
-`NVMeInventoryReady` condition.
+The reporter publishes the RDMA endpoint, link speed, transport, heartbeat
+and aggregate capacity of claimed devices. `status.activeExports` counts
+non-deleting partitions assigned to the node whose last listed state was
+`Exported`. Even an `ExportUnverified` partition can contribute to the count.
+Verify the target, host access and consumer session independently.
 
-The manager expires `Ready` when the reporter heartbeat becomes stale. Placement
-selects capacity from claimed `NVMeDevice` objects, but it rejects a candidate
-unless the corresponding `RDMAStorageNode` is ready, fresh, has a usable RDMA
-endpoint, and reports `NVMeInventoryReady=True`. It also resolves the device's
+The manager [expires stale readiness](#54-rdma-storage-node-reconciler).
+Placement checks the node identity, endpoint and heartbeat at selection and
+again before reserving or publishing an assignment. Both `Ready` and
+`NVMeInventoryReady` must be true for the current node generation.
+Placement uses capacity from claimed `NVMeDevice` objects. It also resolves the device's
 claim reference and verifies the live claim UID, active state, matched device,
 node, and serial before reserving capacity.
 
@@ -710,7 +711,14 @@ entire status write. Physical allocation verification remains with the agent.
 
 File: `internal/controller/rdmastoragenode_controller.go`
 
-This is currently an empty Kubebuilder scaffold. The object is populated by the agent reporter, not actively reconciled by the manager.
+The agent owns the endpoint, inventory and heartbeat. The manager rechecks
+each node after half the 45-second freshness window. If `Ready=True` and the
+heartbeat is missing, older than 45 seconds or more than five seconds ahead,
+the manager sets `Ready=False` with reason `StaleHeartbeat`. A version
+conflict forces a retry so expiry cannot overwrite a newer report. The
+agent restores readiness when it reports a healthy endpoint again.
+Placement, provider and CSI checks enforce freshness independently of
+the manager's next reconciliation.
 
 ## 6. Agent internals
 
@@ -785,11 +793,24 @@ Every 30 seconds the reporter:
 - aggregates capacity from claimed devices;
 - publishes per-source and aggregate inventory health.
 
-This loop is observational, but it also creates API objects. After a complete
-successful scan, hardware that disappeared is marked `Unavailable` while its
-claim identity is retained for safe recovery. During a degraded scan it does
-not infer absence from incomplete data, and placement is blocked until a later
-complete observation restores `NVMeInventoryReady=True`.
+The reporter reads directly from the API and checks resource versions when
+patching existing devices and node status. `KernelNVMeDiscoveryReady` and
+`SPDKNVMeDiscoveryReady` describe discovery. A stopped SPDK daemon is a
+valid empty observation. Failed process inspection degrades that source.
+
+`NVMeInventoryReady` also requires successful publication. A failed device
+read, creation, spec or status patch, missing-device update or list operation
+sets `NVMePublicationFailed` when node status can be written. The reporter
+retains the last complete capacity totals. It retains the previous export
+count if the partition list failed. If the node report itself cannot be
+written, the previous heartbeat ages out.
+
+A failed scan or device publication cannot establish absence. The reporter
+can still quarantine confirmed identity collisions. A complete scan marks
+missing hardware `Unavailable` and preserves claims. A successful retry
+restores inventory readiness. The provider rechecks readiness before granting
+access and before acknowledging the grant. An interrupted acknowledgment
+does not establish that the target revoked access.
 
 ### 6.3 The partition manager
 
@@ -1161,8 +1182,8 @@ The current code has several areas that should be understood as engineering work
 - Controller-side attachment fencing is implemented, but the corrected forced
   takeover path still requires final two-node hardware verification that the old
   consumer can no longer perform I/O.
-- RDMA readiness, routable IPv4/IPv6 endpoint selection, active export
-  reporting, degraded NVMe inventory health, and fail-closed placement are
+- RDMA readiness, routable IPv4/IPv6 endpoint selection, partition export
+  counts, degraded NVMe inventory health, and fail-closed placement are
   implemented.
 
 These limitations do not mean the architecture is invalid. They identify places where a production reliability review should focus.

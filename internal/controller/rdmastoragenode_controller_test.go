@@ -22,8 +22,10 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,7 +34,25 @@ import (
 	"distort/internal/rdmahealth"
 )
 
-var _ = Describe("RDMAStorageNode Controller", func() {
+type heartbeatRaceClient struct {
+	client.Client
+}
+
+func (c heartbeatRaceClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	// The reporter publishes a new observation after the manager reads the expired heartbeat.
+	fresh := obj.(*storagev1alpha1.RDMAStorageNode).DeepCopy()
+	fresh.Status.LastHeartbeatTime = metav1.Now()
+	meta.SetStatusCondition(&fresh.Status.Conditions, metav1.Condition{
+		Type: storagev1alpha1.NVMeInventoryReadyCondition, Status: metav1.ConditionFalse,
+		ObservedGeneration: fresh.Generation, Reason: "NVMePublicationFailed", Message: "device patch failed",
+	})
+	return c.Client.Status().Update(ctx, fresh)
+}
+
+var _ = Describe("RDMAStorageNode Controller", Label("B22"), func() {
 	var reconciler *RDMAStorageNodeReconciler
 
 	BeforeEach(func() {
@@ -86,6 +106,30 @@ var _ = Describe("RDMAStorageNode Controller", func() {
 		Expect(condition).NotTo(BeNil())
 		Expect(condition.Status).To(Equal(metav1.ConditionFalse))
 		Expect(condition.Reason).To(Equal("StaleHeartbeat"))
+	})
+
+	It("preserves a concurrent reporter update during heartbeat expiry", func() {
+		ctx := context.Background()
+		key := types.NamespacedName{Name: "renewed-rdma-node"}
+		node := &storagev1alpha1.RDMAStorageNode{
+			ObjectMeta: metav1.ObjectMeta{Name: key.Name},
+			Spec: storagev1alpha1.RDMAStorageNodeSpec{
+				NodeName: key.Name, RDMAIP: "192.0.2.10", Transport: storagev1alpha1.RDMATransportRoCEv2,
+			},
+		}
+		Expect(k8sClient.Create(ctx, node)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, node) })
+		node.Status.LastHeartbeatTime = metav1.NewTime(time.Now().Add(-2 * rdmahealth.FreshnessWindow))
+		meta.SetStatusCondition(&node.Status.Conditions, metav1.Condition{
+			Type: rdmahealth.ReadyCondition, Status: metav1.ConditionTrue, Reason: "ReporterReady", Message: "ready",
+		})
+		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+		reconciler.Client = heartbeatRaceClient{k8sClient}
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected a conflict, got %v", err)
+		Expect(k8sClient.Get(ctx, key, node)).To(Succeed())
+		Expect(meta.IsStatusConditionTrue(node.Status.Conditions, rdmahealth.ReadyCondition)).To(BeTrue())
+		Expect(meta.IsStatusConditionFalse(node.Status.Conditions, storagev1alpha1.NVMeInventoryReadyCondition)).To(BeTrue())
 	})
 
 	It("expires a materially future-dated reporter heartbeat", func() {

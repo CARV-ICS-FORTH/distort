@@ -30,8 +30,8 @@ const (
 	// RDMATransportInfiniBand represents InfiniBand transport.
 	RDMATransportInfiniBand RDMATransportType = "InfiniBand"
 
-	// NVMeInventoryReadyCondition reports whether every NVMe discovery source
-	// completed successfully during the latest reporter observation.
+	// NVMeInventoryReadyCondition reports whether the latest scan completed
+	// both discovery and publication of the node inventory.
 	NVMeInventoryReadyCondition = "NVMeInventoryReady"
 )
 
@@ -61,18 +61,18 @@ type RDMAStorageNodeSpec struct {
 
 // RDMAStorageNodeStatus defines the observed state of RDMAStorageNode.
 type RDMAStorageNodeStatus struct {
-	// LastHeartbeatTime is the last successful reporter observation for this node.
+	// LastHeartbeatTime is the last node report, including degraded observations.
 	// +optional
 	LastHeartbeatTime metav1.Time `json:"lastHeartbeatTime,omitempty"`
 
-	// TotalCapacity is the sum of capacities of all Available or Claimed NVMeDevices on this node.
+	// TotalCapacity is the total claimed capacity at the last complete inventory.
 	TotalCapacity resource.Quantity `json:"totalCapacity,omitempty"`
 
-	// FreeCapacity is the sum of free capacities across all Claimed NVMeDevices on this node.
-	// Used by the Mgmt-Controller to schedule new NVMePartitions.
+	// FreeCapacity is the free claimed capacity at the last complete inventory.
 	FreeCapacity resource.Quantity `json:"freeCapacity,omitempty"`
 
-	// ActiveExports is the number of active NVMe-oF subsystems currently exported by this node.
+	// ActiveExports counts non-deleting NVMePartitions assigned to this node whose
+	// last listed state was Exported. Live targets and sessions require separate checks.
 	ActiveExports int `json:"activeExports,omitempty"`
 
 	// Conditions represent the current state of the RDMAStorageNode resource.
@@ -89,7 +89,7 @@ type RDMAStorageNodeStatus struct {
 // +kubebuilder:printcolumn:name="RDMA IP",type="string",JSONPath=".spec.rdmaIP",description="RDMA Portal IP"
 // +kubebuilder:printcolumn:name="Transport",type="string",JSONPath=".spec.transport",description="Transport Type"
 // +kubebuilder:printcolumn:name="Free Cap",type="string",JSONPath=".status.freeCapacity",description="Available Storage"
-// +kubebuilder:printcolumn:name="Exports",type="integer",JSONPath=".status.activeExports",description="Active Subsystems"
+// +kubebuilder:printcolumn:name="Exports",type="integer",JSONPath=".status.activeExports",description="Non-deleting partitions recorded as Exported"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 
 // RDMAStorageNode is the Schema for the rdmastoragenodes API
