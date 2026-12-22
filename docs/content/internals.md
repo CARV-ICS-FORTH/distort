@@ -490,7 +490,24 @@ takeover requires [administrator fencing](/using/#single-writer-access-and-force
 and an annotation on the current attachment. Both unpublish and forced
 revocation use UID and resource-version preconditions. If the attachment
 is replaced, the old waiter finishes without deleting the new owner.
-Live takeover verification remains open under F25 and F36.
+The agent serializes reconciliation for each physical serial across overlapping
+agent processes using a file lock on the host's shared `/dev`. It rechecks
+both object versions around target changes. CSI verifies the partition
+allocation, reserved UID, attachment ID, finalizer and condition generation
+and rereads the attachment before returning success.
+
+For SPDK the provider checks the [subsystem controller and queue inventories](https://spdk.io/doc/jsonrpc.html).
+An existing target must have a closed ACL and empty session inventories
+before a new grant. On retries each controller must belong to the requested
+host and each queue must map to a verified controller. The kernel path
+unlinks the port, removes the verified host, [disables the namespace](https://codebrowser.dev/linux/linux/drivers/nvme/target/core.c.html#623)
+and removes the namespace and subsystem. It checks their disappearance.
+A new grant uses a fresh subsystem even if the previous ACL was empty.
+The backing GPT partition survives detach. Unexpected ACLs block replacement.
+
+An uncertain revocation keeps the attachment finalizer. The partition
+reports `CleanupBlocked` with reason `RevocationUnverified`. Live takeover
+verification remains open under [F25 and F36](/local-testing/#p0-10-single-writer-takeover).
 
 ## 4. DISTORT custom resources
 
@@ -581,8 +598,7 @@ exported partition. Its spec contains:
 - a unique attachment ID that distinguishes consecutive ownership lifetimes.
 
 Status records the observed attachment ID and an `AccessReady` condition. A
-finalizer keeps the object present until the agent has revoked the old target
-ACL, preventing a delayed CSI unpublish from silently authorizing two consumers.
+finalizer keeps the object present through [verified target revocation](#38-controller-side-attachment-fencing).
 
 ### 4.5 `RDMAStorageNode`
 

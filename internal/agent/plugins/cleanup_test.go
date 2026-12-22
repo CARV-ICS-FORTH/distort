@@ -55,6 +55,7 @@ case "$1" in
  bdev_lvol_get_lvstores) echo "$STORES"; exit ;;
  bdev_get_bdevs)
    if [ -f "$STATE.deleted" ]; then echo "$REMAINING"; else echo "$BDEVS"; fi; exit ;;
+ nvmf_subsystem_get_controllers|nvmf_subsystem_get_qpairs) echo '[]'; exit ;;
  nvmf_get_subsystems)
    if [ -f "$STATE.closed" ]; then echo '[]'; else echo "$SUBS"; fi; exit ;;
 esac

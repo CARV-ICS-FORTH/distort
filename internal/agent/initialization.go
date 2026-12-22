@@ -27,14 +27,18 @@ func (p *PartitionManager) lockInitialization(serial string) (*os.File, error) {
 	if p.probe != nil {
 		root = p.probe.usage.block
 	}
-	name := fmt.Sprintf(".distort-init-%x", sha256.Sum256([]byte(serial)))
+	return lockHostSerial(root, "init", serial)
+}
+
+func lockHostSerial(root, operation, serial string) (*os.File, error) {
+	name := fmt.Sprintf(".distort-%s-%x", operation, sha256.Sum256([]byte(serial)))
 	f, err := os.OpenFile(filepath.Join(root, name), os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err
 	}
 	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("initialization lock: %w", err)
+		return nil, fmt.Errorf("%s lock: %w", operation, err)
 	}
 	return f, nil
 }

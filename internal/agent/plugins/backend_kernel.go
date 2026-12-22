@@ -17,7 +17,19 @@ import (
 	"distort/internal/storageoptions"
 )
 
-type KernelBackend struct{}
+type KernelBackend struct {
+	id             VolumeIdentity
+	portalIP       string
+	portalPort     int
+	authorizedHost string
+}
+
+func (k *KernelBackend) ForAllocation(id VolumeIdentity, ip string, port int, host string) *KernelBackend {
+	return &KernelBackend{id: id, portalIP: ip, portalPort: port, authorizedHost: host}
+}
+
+// Configfs removes the virtual attributes along with the group.
+var removeKernelGroup = os.Remove
 
 func init() {
 	RegisterTargetBackend(&KernelBackend{})
@@ -295,8 +307,6 @@ func (k *KernelBackend) checkExport(ctx context.Context, nqn, blockPath, portalI
 	portPath := filepath.Join(nvmetPath, "ports", kernelPortID)
 	requiredValues := map[string]string{
 		filepath.Join(subsystemPath, "attr_allow_any_host"): "0",
-		filepath.Join(namespacePath, "device_path"):         blockPath,
-		filepath.Join(namespacePath, "enable"):              "1",
 		filepath.Join(portPath, "addr_adrfam"):              addressFamily,
 		filepath.Join(portPath, "addr_trtype"):              "rdma",
 		filepath.Join(portPath, "addr_trsvcid"):             strconv.Itoa(portalPort),
@@ -315,14 +325,21 @@ func (k *KernelBackend) checkExport(ctx context.Context, nqn, blockPath, portalI
 	if err != nil {
 		return fmt.Errorf("list kernel export namespaces: %w", err)
 	}
-	if len(namespaces) != 1 || namespaces[0].Name() != "1" {
-		return fmt.Errorf("kernel subsystem %s must expose exactly namespace 1", nqn)
-	}
 	linkPath := filepath.Join(portPath, "subsystems", nqn)
-	if allowDisconnected {
-		if _, err := os.Lstat(linkPath); os.IsNotExist(err) {
-			return nil
-		}
+	_, linkErr := os.Lstat(linkPath)
+	disconnected := allowDisconnected && os.IsNotExist(linkErr)
+	if disconnected && len(namespaces) == 0 {
+		return nil // interrupted subsystem removal
+	}
+	if len(namespaces) != 1 || namespaces[0].Name() != "1" || !configValueMatches(filepath.Join(namespacePath, "device_path"), blockPath) {
+		return fmt.Errorf("kernel subsystem %s must expose only namespace 1 on %s", nqn, blockPath)
+	}
+	enabled, err := configValue(filepath.Join(namespacePath, "enable"))
+	if err != nil || (enabled != "1" && (!disconnected || enabled != "0")) {
+		return fmt.Errorf("kernel namespace state unverified on %s", nqn)
+	}
+	if disconnected {
+		return nil
 	}
 	if !kernelLinkMatches(linkPath, subsystemPath) {
 		return fmt.Errorf("kernel subsystem %s is not linked to port %s", nqn, kernelPortID)
@@ -358,7 +375,18 @@ func (k *KernelBackend) ExportVolume(
 	klog.InfoS("Ensuring kernel NVMe-oF target export", "blockPath", blockPath, "nqn", nqn, "portalIP", portalIP, "portalPort", portalPort)
 
 	subsystemPath := filepath.Join(nvmetPath, "subsystems", nqn)
-	if err := os.MkdirAll(subsystemPath, 0755); err != nil {
+	if _, err := os.Lstat(subsystemPath); err == nil && k.id.VolumeName != "" {
+		host, err := kernelAuthorizedHost(subsystemPath)
+		if err != nil {
+			return "", err
+		}
+		if host != "" && host != k.authorizedHost {
+			return "", fmt.Errorf("unexpected kernel host on %s", nqn)
+		}
+	} else if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Join(subsystemPath, "allowed_hosts"), 0755); err != nil {
 		return "", fmt.Errorf("create kernel target subsystem %s: %w", nqn, err)
 	}
 	if err := os.WriteFile(filepath.Join(subsystemPath, "attr_allow_any_host"), []byte("0"), 0644); err != nil {
@@ -380,61 +408,70 @@ func (k *KernelBackend) ExportVolume(
 	return nqn, nil
 }
 
+func kernelAuthorizedHost(subsystem string) (string, error) {
+	if !configValueMatches(filepath.Join(subsystem, "attr_allow_any_host"), "0") {
+		return "", fmt.Errorf("unverified kernel host policy on %s", subsystem)
+	}
+	hosts := filepath.Join(subsystem, "allowed_hosts")
+	entries, err := os.ReadDir(hosts)
+	if err != nil || len(entries) == 0 {
+		return "", err
+	}
+	name := entries[0].Name()
+	target := filepath.Join(nvmetPath, "hosts", name)
+	info, err := os.Lstat(target)
+	if len(entries) != 1 || err != nil || !info.IsDir() || !kernelLinkMatches(filepath.Join(hosts, name), target) {
+		return "", fmt.Errorf("unexpected kernel ACL on %s", subsystem)
+	}
+	return name, nil
+}
+
 func (k *KernelBackend) ReconcileHostAccess(ctx context.Context, nqn, hostNQN string) error {
-	if err := ctx.Err(); err != nil {
+	if nqn != volumeidentity.NQN(k.id.VolumeName) || k.id.VolumeName == "" {
+		return fmt.Errorf("missing kernel allocation for %s", nqn)
+	}
+	check := func() error { return k.CheckExport(ctx, nqn, k.id.BackendVolumeID, k.portalIP, k.portalPort, nil) }
+	if err := check(); err != nil {
 		return err
 	}
-	subsystemPath := filepath.Join(nvmetPath, "subsystems", nqn)
-	allowAnyPath := filepath.Join(subsystemPath, "attr_allow_any_host")
-	allowAny, err := os.ReadFile(allowAnyPath)
+	subsystem := filepath.Join(nvmetPath, "subsystems", nqn)
+	host, err := kernelAuthorizedHost(subsystem)
 	if err != nil {
-		return fmt.Errorf("read unrestricted host policy for %s: %w", nqn, err)
+		return err
 	}
-	allowedHostsPath := filepath.Join(subsystemPath, "allowed_hosts")
-	entries, err := os.ReadDir(allowedHostsPath)
-	if err != nil {
-		return fmt.Errorf("list allowed hosts for %s: %w", nqn, err)
+	if host == hostNQN {
+		return nil
 	}
-	exact := strings.TrimSpace(string(allowAny)) == "0" && len(entries) <= 1
-	if hostNQN == "" {
-		exact = exact && len(entries) == 0
-	} else {
-		exact = exact && len(entries) == 1 && entries[0].Name() == hostNQN
-	}
-	linkPath := filepath.Join(nvmetPath, "ports", kernelPortID, "subsystems", nqn)
-	if exact {
-		return ensureKernelSubsystemLink(linkPath, subsystemPath)
+	if host != "" {
+		return fmt.Errorf("kernel target %s has a different owner", nqn)
 	}
 
-	// Unlinking the subsystem from its port disconnects existing controllers.
-	// Keep it disconnected until every stale host has been removed.
-	if err := os.Remove(linkPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("disconnect subsystem %s before changing host access: %w", nqn, err)
+	// Configfs does not enumerate live controllers. Never grant on an old
+	// subsystem, even with an empty ACL. Disable and remove its namespace
+	// and retire the subsystem before exposing the verified mapping anew.
+	if err := k.UnexportVolume(ctx, nqn); err != nil {
+		return err
 	}
-	if err := os.WriteFile(allowAnyPath, []byte("0"), 0644); err != nil {
-		return fmt.Errorf("disable unrestricted host access for %s: %w", nqn, err)
+	if _, err := k.ExportVolume(ctx, k.id.VolumeName, k.id.BackendVolumeID, k.portalIP, k.portalPort, nil); err != nil {
+		return err
 	}
-	for _, entry := range entries {
-		if err := os.Remove(filepath.Join(allowedHostsPath, entry.Name())); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove stale host %s from %s: %w", entry.Name(), nqn, err)
-		}
+	if host, err := kernelAuthorizedHost(subsystem); err != nil || host != "" {
+		return fmt.Errorf("could not verify closed kernel target %s: %v", nqn, err)
+	}
+	hostPath := filepath.Join(nvmetPath, "hosts", hostNQN)
+	if err := os.Mkdir(hostPath, 0755); err != nil && !os.IsExist(err) {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if hostNQN != "" {
-		hostPath := filepath.Join(nvmetPath, "hosts", hostNQN)
-		if err := os.Mkdir(hostPath, 0755); err != nil && !os.IsExist(err) {
-			return fmt.Errorf("create NVMe target host %s: %w", hostNQN, err)
-		}
-		if err := os.Symlink(hostPath, filepath.Join(allowedHostsPath, hostNQN)); err != nil && !os.IsExist(err) {
-			return fmt.Errorf("authorize host %s for %s: %w", hostNQN, nqn, err)
-		}
+	if err := os.Symlink(hostPath, filepath.Join(subsystem, "allowed_hosts", hostNQN)); err != nil {
+		return err
 	}
-	if err := os.Symlink(subsystemPath, linkPath); err != nil && !os.IsExist(err) {
-		return fmt.Errorf("reconnect subsystem %s after changing host access: %w", nqn, err)
+	if host, err := kernelAuthorizedHost(subsystem); err != nil || host != hostNQN {
+		return fmt.Errorf("could not verify exclusive kernel access on %s: %v", nqn, err)
 	}
-	return nil
+	return check()
 }
 
 func (k *KernelBackend) UnexportVolume(ctx context.Context, nqn string) error {
@@ -475,12 +512,12 @@ func (k *KernelBackend) UnexportVolume(ctx context.Context, nqn string) error {
 		return fmt.Errorf("failed to disable namespace: %w", err)
 	}
 
-	if err := os.Remove(nsPath); err != nil && !os.IsNotExist(err) {
+	if err := removeKernelGroup(nsPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to remove namespace: %w", err)
 	}
 
 	// Remove subsystem
-	if err := os.Remove(subsysPath); err != nil && !os.IsNotExist(err) {
+	if err := removeKernelGroup(subsysPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to remove subsystem: %w", err)
 	}
 

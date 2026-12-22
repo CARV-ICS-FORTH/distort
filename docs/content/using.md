@@ -213,7 +213,7 @@ kubectl get nvmedeviceclaims
 
 ## Upgrading allocation recovery
 
-The following steps apply to development builds through P0-09. The
+The following steps apply to development builds through P0-10. The
 published 0.5.0 image predates the changes. Use a matching build, chart
 and CRDs when evaluating them in the disposable lab.
 
@@ -251,6 +251,12 @@ verify the recorded identities. If setup or creation was interrupted and
 there is no conclusive result, preserve the reservation and finalizer.
 Do not reset the phase, remove identifiers, create replacement storage
 or force-remove the finalizer. See the [recovery decision table](/internals/#64-allocation-and-recovery).
+
+Before enabling P0-10, stop earlier provider agents. Check that the new
+agent can lock files on the shared host `/dev` mount. Verify that SPDK
+supports `nvmf_subsystem_get_controllers` and `nvmf_subsystem_get_qpairs`.
+Wait for the new agent to confirm the partition grant UID and attachment
+status before resuming publish requests. No new CRD fields are needed for P0-10.
 
 ### Verifying CSI node mounts
 
@@ -491,6 +497,14 @@ current attachment with `storage.distort.io/force-detach-node=<current-node>`.
 If ownership changes, recheck the owner and fencing evidence. A terminating
 claim blocks takeover. The [F25 and F36 checks](/review-findings/#open-hardware-validation)
 still require live evidence of the handoff.
+
+Use a resource-version precondition when annotating the verified owner.
+If the partition reports `CleanupBlocked` with reason `RevocationUnverified`,
+preserve both finalizers and the original allocation. Inspect the recorded
+NQN, host and target state. Restore visibility of the original SPDK
+controller and queue inventories or kernel configfs tree. Allow the
+agent to retry. Never bypass the wait by manually changing host links or
+removing the attachment finalizer.
 
 ### SPDK memory and RDMA queue tuning
 

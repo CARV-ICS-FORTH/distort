@@ -1,8 +1,8 @@
 # DISTORT P0 storage safety remediation plan
 
-**Status on 17 December 2026.** P0-01 through P0-08 are committed on the local `dev` branch. P0-09 is implemented and tested in the working tree based on `02749b6`. No package has full hardware sign-off. The production decision remains **no-go**.
+**Status on 22 December 2026.** P0-01 through P0-09 are committed on the local `dev` branch. P0-10 has local coverage in the working tree based on `46547fa`. No package has full hardware sign-off. The production decision remains **no-go**.
 
-**Next work is [P0-10](#p0-10-single-writer-takeover).** Start with local F36 ordering tests. F25 remains a guarded hardware check. The [Linux validation handoff](linux-validation-handoff-p0-01-to-03.md) records the local evidence and the separate lab work for P0-01 through P0-09.
+**Next work is [P0-11](#p0-11-recovery-acceptance).** Start with simulated provider failure and a metadata restoration runbook. F25 and F36 remain guarded hardware checks. The [Linux validation handoff](linux-validation-handoff-p0-01-to-03.md) records the local evidence and the separate lab work for P0-01 through P0-10.
 
 **Baseline** — [Audit of 16 December 2026](audit-2026-12-16.md), revision `51402d96df4003ae0496e0d496b2f4ba867dcdfb`, version 0.5.0. The findings identify source-level gaps and risks. Reproduce the relevant behavior before claiming a runtime failure.
 
@@ -10,7 +10,7 @@
 
 ## 1. Scope and sequencing
 
-The ten P0 priorities in audit section 11 map to work packages below. The plan also includes every P0 scenario in audit section 8. F25 remains a guarded hardware test. F26–F35, F37 and F42 now have host coverage. Selection varies by test layer. See the [coverage and selection guide](../content/testing.md#p0-storage-safety-coverage). The additional safety work under B10, B12, B16, B18, B24 and B28 is limited to dependencies of these P0 fixes. The broader P1 backlog remains open.
+The ten P0 priorities in audit section 11 map to work packages below. The plan also includes every P0 scenario in audit section 8. F25 remains a guarded hardware test. F26–F37 and F42 now have host coverage. Selection varies by test layer. See the [coverage and selection guide](../content/testing.md#p0-storage-safety-coverage). The additional safety work under B10, B12, B16, B18, B24 and B28 is limited to dependencies of these P0 fixes. The broader P1 backlog remains open.
 
 | Order | Work package | Audit findings | Required scenarios | Depends on | Suggested owner |
 |---|---|---|---|---|---|
@@ -40,8 +40,9 @@ The package sections below retain the original requirements and acceptance scena
 | P0-06 | `136f5e6` | [F32](../content/local-testing.md#p0-06-claim-drain-checks) traces claim ownership and finalizers through two namespaces, simulated ACL removal and lost replies. | Verify continued I/O during drain, actual revocation, namespace deletion, agent outage and sibling checksums. |
 | P0-07 | `1b2fc7c` | [F33](../content/local-testing.md#p0-07-cold-spdk-cleanup-checks) covers same-boot controller recovery, conflicting inventories, repeat deletion and capacity retention. | Delete the last volume with a stopped target, repeat after agent restart, independently reload the store, verify a sibling and rerun F5 and F17. |
 | P0-08 | `02749b6` | [F34 and F37](../content/local-testing.md#p0-08-backend-and-capacity-checks) cover independent manager clients, backend conflicts, lost writes, claim changes, legacy assignments and cleanup. | Repeat with overlapping manager processes, delayed provider setup, real driver transitions and verified teardown. |
-| P0-09 | Working tree | [F35](../content/local-testing.md#p0-09-staging-mount-checks) covers missing and replaced mounts, overlapping RPCs, cancellation and retries. A private Linux namespace exercised real writable and read-only binds on tmpfs. | Check kubelet propagation, host and Pod mount tables, the sentinel and remounts across a CSI restart on both backends. |
-| P0-10–11 | Planned | F36 is next. F25 has a guarded test. F44 and F50 remain planned. | Ordered writer takeover and recovery under provider or metadata loss. |
+| P0-09 | `46547fa` | [F35](../content/local-testing.md#p0-09-staging-mount-checks) covers missing and replaced mounts, overlapping RPCs, cancellation and retries. A private Linux namespace exercised real writable and read-only binds on tmpfs. | Check kubelet propagation, host and Pod mount tables, the sentinel and remounts across a CSI restart on both backends. |
+| P0-10 | Working tree | [F36](../content/local-testing.md#p0-10-single-writer-takeover) exercises CSI and finalizer ordering with envtest, agent restart, configfs retirement and simulated SPDK controllers and queues. | Run guarded F25 and F36 separately. Prove I/O rejection, failed reconnect, preserved records and cleanup on each backend. |
+| P0-11 | Planned | F44 and F50 are next. | Verify recovery under provider or metadata loss. |
 
 The P0-04 release-container probe stopped with an illegal instruction before live RPC capture. Use a candidate image built from the reviewed checkout and verify CPU compatibility before running the lab suite. Host checks can proceed independently.
 
@@ -283,7 +284,9 @@ Use envtest barriers around reads and writes, including injected conflicts again
 
 ## P0-10 Single-writer takeover
 
-**Location** — [Controller attachment](../../internal/csi/controller_attachment.go), [agent access reconciliation](../../internal/agent/partition_manager.go), [SPDK ACLs](../../internal/agent/plugins/backend_spdk.go), [kernel ACLs](../../internal/agent/plugins/backend_kernel.go), [existing guarded F25](../../test/e2e/regression_e2e_test.go).
+**Location** — [Controller attachment](../../internal/csi/controller_attachment.go), [agent access reconciliation](../../internal/agent/partition_manager.go), [SPDK ACLs](../../internal/agent/plugins/backend_spdk.go), [kernel ACLs](../../internal/agent/plugins/backend_kernel.go), [guarded F25 and F36](../../test/e2e/regression_e2e_test.go), [ordered takeover probe](../../test/e2e/takeover_test.go).
+
+**Local result.** The original implementation granted access through unrestricted kernel policy and called SPDK add-host while an old controller or queue remained. The new F36 tests reject both transitions. A simulated lost response and surviving session keep the old finalizer. A separate two-client API test verifies that the waiting CSI request cannot replace the old UID until release. The compiled lab probe uses an additional test finalizer to prevent B from acquiring access before independent observations complete. The [handoff](linux-validation-handoff-p0-01-to-03.md#p0-10-working-tree) distinguishes this experiment from operator fencing.
 
 **Required behavior.** The current owner retains exclusive write access until verified revocation. A replacement must remain blocked whenever fencing is uncertain. Preserve the documented requirement for an administrator to fence the old node before approving forced takeover. A lost heartbeat or unreachable API is insufficient.
 
@@ -307,7 +310,7 @@ Use envtest barriers around reads and writes, including injected conflicts again
 
 Instrument the provider and both consumers on a common ordered timeline. Use barriers around revoke and grant, monotonic sequence IDs, bounded I/O and an independent observer. Distinguish a rejected write from a hung process, cached read, dead Pod or failed test probe. A timeout with no positive fencing evidence is inconclusive. Checking a failure marker and then reading an already-ready replacement is insufficient to establish order.
 
-**Exit evidence** — Ordered revocation and grant trace for each backend, acknowledged record checksums, old-host reconnect denial, provider inventory and clean final teardown. Keep F25 guarded until its corrected hardware rerun passes. Follow the [testing policy](../content/testing.md) when promoting it into the normal suite.
+**Exit evidence** — Ordered revocation and grant trace for each backend, acknowledged record checksums, old-host reconnect denial, provider inventory and clean final teardown. Keep F25 and F36 guarded until their respective hardware runs pass. Follow the [testing policy](../content/testing.md) when promoting either case into the normal suite.
 
 ## P0-11 Recovery acceptance
 
@@ -355,7 +358,7 @@ make test-env-all
 make test-e2e-regression FINDING=F25
 ```
 
-Use the creation target for a new lab and the documented redeploy workflow for an existing lab. F25 currently uses the known-failure guard. Once promoted, run it through the normal E2E suite. F26 needs an explicit opt-in and F27 extends existing persistence tests. Follow the [lab sequence](linux-validation-handoff-p0-01-to-03.md#4-run-the-hardware-checks-in-order) for selection and manual fault cases.
+Use the creation target for a new lab and the documented redeploy workflow for an existing lab. Run `make test-e2e-regression FINDING=F36` on a separate clean kernel fixture after smoke checks. Both takeover cases use the known-failure guard. F26 needs an explicit opt-in and F27 extends existing persistence tests. Follow the [lab sequence](linux-validation-handoff-p0-01-to-03.md#4-run-the-hardware-checks-in-order) for selection and manual fault cases.
 
 ### Evidence bundle for each work package
 

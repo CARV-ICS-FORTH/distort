@@ -231,8 +231,20 @@ func TestReadinessAndFencingGatesAreNotOverstated(t *testing.T) {
 	if !strings.Contains(f25[1], `"known-failure"`) || !strings.Contains(e2e, `requireKnownE2E("F25")`) {
 		t.Fatal("F25 must remain explicitly selected while hardware verification is pending")
 	}
-	if !strings.Contains(e2e, "f25-old-io-failed") {
-		t.Fatal("F25 does not prove old-node I/O failure during takeover")
+	if !strings.Contains(e2e, `Label("known-failure", "F36", "csi", "kernel")`) ||
+		!strings.Contains(e2e, `requireKnownE2E("F36")`) {
+		t.Fatal("F36 requires explicit lab selection")
+	}
+	probe := readRepositoryFile(t, "test/e2e/takeover_test.go")
+	for _, step := range []string{
+		"patchOwner(getOwner(Default)", `observeTarget(f, "")`, "Input/output error", "--duplicate-connect",
+		`"delete", "pod", firstPod, "--wait=true"`, "patchOwner(held", "B ready", "secondPod, secondConsumer, pvcName",
+	} {
+		_, remaining, found := strings.Cut(probe, step)
+		if !found {
+			t.Fatalf("missing or out-of-order takeover step %s", step)
+		}
+		probe = remaining
 	}
 }
 

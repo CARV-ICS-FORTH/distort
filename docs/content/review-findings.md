@@ -37,7 +37,7 @@ path tests must run only in the guarded three-node Vagrant/K3s lab.
 | Helm lint/render and Hugo build | Required |
 | Tagged E2E suite compilation | Required |
 | Green Vagrant/K3s hardware suite | Required for data-path changes |
-| Corrected two-node forced-takeover test (F25) | Pending hardware rerun |
+| Two-node forced takeover (F25 SPDK and F36 kernel) | Pending hardware verification |
 | External CSI conformance suite | Not yet run |
 
 Run `make test-ci` for the complete host-side gate. See [Testing
@@ -46,8 +46,8 @@ hardware workflow.
 
 ## Storage safety work in development
 
-As of 17 December 2026, P0-01 through P0-08 are committed on the local
-development branch. P0-09 has passed local tests in the working tree.
+As of 22 December 2026, P0-01 through P0-09 are committed on the local
+development branch. P0-10 has passed local tests in the working tree.
 The [coverage table](/testing/#p0-storage-safety-coverage) links the host
 regressions to the outstanding hardware checks for each package. None of
 these changes has full lab sign-off. The released 0.5 image predates them.
@@ -72,12 +72,15 @@ before evaluating this code.
 
 ## Open hardware validation
 
-### F25: two-node forced-takeover verification
+### F25 and F36 two-node takeover verification
 
 The implementation maintains a durable `NVMeVolumeAttachment`, rejects a
 competing writer, revokes the previous target ACL before authorizing a
 replacement, and requires an administrator annotation for forced takeover.
-Unit, controller, backend, and chart tests cover this ordering. The corrected F25 case still needs a clean two-node SPDK run proving that old-node I/O fails before the new writer is admitted. P0-10 extends this to both backends.
+Local F36 tests cover object lifetimes, failed revocation, surviving SPDK
+sessions and kernel subsystem retirement. Both [guarded cases](/local-testing/#p0-10-single-writer-takeover)
+still need independent evidence of old-writer I/O rejection and denied
+reconnection before the second consumer is admitted.
 
 Until that gate passes, treat forced takeover as an experimental recovery
 operation. Fence or otherwise prove the old consumer is unable to access the

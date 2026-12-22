@@ -137,7 +137,13 @@ Device authorization and volume identity are persisted in Kubernetes rather than
 - The CSI node plugin derives the NQN from the handle and checks the live namespace and staging mount before publishing. See [mount verification](/internals/#nodepublishvolume).
 - Name-only handles cannot prove node-side ownership. Controller deletion retains a separate compatibility check for unambiguous legacy objects.
 
-Consumer-side ownership is also explicit. The chart declares `attachRequired: true`, the CSI controller implements `ControllerPublishVolume` and `ControllerUnpublishVolume`, and a durable `NVMeVolumeAttachment` authorizes exactly one node and host NQN at a time. The agent reserves the requested attachment UID on the partition before granting access. CSI deletes carry UID and resource-version preconditions to protect replacement objects. A competing node is rejected. Forced takeover requires an administrator to confirm fencing and annotate the current attachment before the agent revokes the old ACL and grants the replacement. Final corrected two-node hardware verification remains tracked as F25 in the [review findings](/review-findings/).
+Consumer-side ownership is also explicit. The chart declares `attachRequired: true`, the CSI controller implements `ControllerPublishVolume` and `ControllerUnpublishVolume`, and a durable `NVMeVolumeAttachment` authorizes exactly one node and host NQN at a time. The agent reserves the requested attachment UID on the partition before granting access. CSI deletes carry UID and resource-version preconditions to protect replacement objects. A competing node is rejected. Forced takeover requires an administrator to fence the old node and annotate the current attachment.
+
+The provider retains the old attachment finalizer until it verifies revocation.
+SPDK checks the host list, controllers and queue pairs. The kernel backend
+disables the namespace and retires the old subsystem. Both verify the
+replacement mapping and host before reporting readiness. Live writer exclusion
+still needs [F25 and F36 hardware evidence](/review-findings/#open-hardware-validation).
 
 ## Current capability boundary
 

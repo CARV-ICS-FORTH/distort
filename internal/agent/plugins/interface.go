@@ -44,9 +44,8 @@ type TargetBackend interface {
 	// UnexportVolume removes the NVMe-oF target export for the given volume.
 	UnexportVolume(ctx context.Context, nqn string) error
 
-	// ReconcileHostAccess makes hostNQN the only host authorized for the
-	// subsystem. An empty hostNQN revokes all access. Implementations must revoke
-	// old connections before authorizing a replacement host.
+	// ReconcileHostAccess verifies exclusive access or grants a closed target.
+	// An empty hostNQN verifies closure. Only HostRevoker can retire an owner.
 	ReconcileHostAccess(ctx context.Context, nqn string, hostNQN string) error
 }
 

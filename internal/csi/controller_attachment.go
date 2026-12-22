@@ -8,6 +8,7 @@ import (
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -97,6 +98,13 @@ func (cs *ControllerServer) ControllerPublishVolume(ctx context.Context, req *cs
 				return nil, status.Errorf(codes.FailedPrecondition,
 					"Volume is attached to node %q; annotate %s with %s=%q only after confirming the old node is fenced",
 					existing.Spec.NodeID, key.String(), attachmentidentity.ForceDetachAnnotation, existing.Spec.NodeID)
+			}
+			var protected *storagev1alpha1.NVMeVolumeAttachment
+			if slices.Contains(existing.Finalizers, attachmentidentity.Finalizer) || existing.Status.ObservedAttachmentID != "" {
+				protected = &existing
+			}
+			if err := cs.checkPublishPartition(ctx, partition, protected); err != nil {
+				return nil, err
 			}
 			if err := cs.deleteAttachment(ctx, &existing, true); err != nil {
 				return nil, err
@@ -194,7 +202,7 @@ func (cs *ControllerServer) deleteAttachment(ctx context.Context, a *storagev1al
 	return status.Error(codes.Aborted, "Attachment changed during revocation, retry with current owner")
 }
 
-func (cs *ControllerServer) checkPublishPartition(ctx context.Context, expected *storagev1alpha1.NVMePartition, ready *storagev1alpha1.NVMeVolumeAttachment) error {
+func (cs *ControllerServer) checkPublishPartition(ctx context.Context, expected *storagev1alpha1.NVMePartition, owner *storagev1alpha1.NVMeVolumeAttachment) error {
 	var current storagev1alpha1.NVMePartition
 	if err := cs.k8sClient.Get(ctx, client.ObjectKeyFromObject(expected), &current); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -202,7 +210,10 @@ func (cs *ControllerServer) checkPublishPartition(ctx context.Context, expected 
 		}
 		return status.Errorf(codes.Internal, "Read partition during publish: %v", err)
 	}
-	if !samePartition(expected, &current) || current.Status.State != storagev1alpha1.NVMePartitionStateExported {
+	before, after := expected.Status, current.Status
+	before.Conditions, after.Conditions = nil, nil
+	if !samePartition(expected, &current) || current.Generation != expected.Generation ||
+		current.Status.State != storagev1alpha1.NVMePartitionStateExported || !apiequality.Semantic.DeepEqual(before, after) {
 		return status.Error(codes.Aborted, "Partition changed during publish")
 	}
 	// A publish or forced takeover must not create a pending owner while
@@ -217,10 +228,13 @@ func (cs *ControllerServer) checkPublishPartition(ctx context.Context, expected 
 			return status.Error(codes.FailedPrecondition, "The owning device claim is no longer active")
 		}
 	}
-	if ready != nil {
-		fingerprint, present := ready.Annotations[attachmentidentity.FingerprintAnnotation]
-		if present && (fingerprint != current.Spec.RequestFingerprint || current.Annotations[attachmentidentity.GrantAnnotation] != string(ready.UID)) {
-			return status.Error(codes.Aborted, "Partition grant does not match the ready attachment")
+	if owner != nil {
+		fingerprint, present := owner.Annotations[attachmentidentity.FingerprintAnnotation]
+		if !slices.Contains(owner.Finalizers, attachmentidentity.Finalizer) ||
+			(owner.Status.ObservedAttachmentID != "" && owner.Status.ObservedAttachmentID != owner.Spec.AttachmentID) ||
+			(present && fingerprint != current.Spec.RequestFingerprint) ||
+			current.Annotations[attachmentidentity.GrantAnnotation] != string(owner.UID) {
+			return status.Error(codes.Aborted, "Partition grant does not match the attachment owner")
 		}
 	}
 	return nil
@@ -262,8 +276,23 @@ func (cs *ControllerServer) waitForAttachmentReady(ctx context.Context, key type
 		if !sameAttachment(current, expected) || current.Spec != expected.Spec || !current.DeletionTimestamp.IsZero() {
 			return false, status.Error(codes.Aborted, "Volume attachment was revoked while waiting for target authorization")
 		}
-		if slices.Contains(current.Finalizers, attachmentidentity.Finalizer) && current.Status.ObservedAttachmentID == expected.Spec.AttachmentID && meta.IsStatusConditionTrue(current.Status.Conditions, attachmentidentity.AccessReadyCondition) {
-			return true, cs.checkPublishPartition(ctx, partition, current)
+		condition := meta.FindStatusCondition(current.Status.Conditions, attachmentidentity.AccessReadyCondition)
+		if slices.Contains(current.Finalizers, attachmentidentity.Finalizer) && current.Status.ObservedAttachmentID == expected.Spec.AttachmentID &&
+			condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == current.Generation {
+			if err := cs.checkPublishPartition(ctx, partition, current); err != nil {
+				return false, err
+			}
+			var confirmed storagev1alpha1.NVMeVolumeAttachment
+			if err := cs.k8sClient.Get(ctx, key, &confirmed); err != nil {
+				if apierrors.IsNotFound(err) {
+					return false, status.Error(codes.Aborted, "Attachment disappeared during publication")
+				}
+				return false, status.Errorf(codes.Internal, "Confirm attachment: %v", err)
+			}
+			if !sameAttachment(&confirmed, current) || confirmed.ResourceVersion != current.ResourceVersion {
+				return false, status.Error(codes.Aborted, "Attachment changed during publication")
+			}
+			return true, nil
 		}
 		return false, cs.checkPublishPartition(ctx, partition, nil)
 	}, "Timed out waiting for provider target to authorize attachment")

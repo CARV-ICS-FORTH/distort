@@ -39,14 +39,17 @@ func (s *SPDKBackend) RevokeHost(ctx context.Context, r Revocation) error {
 	current, err := target.inspectExport(ctx, r.NQN)
 	// Both states require the original bdev in the live inventory. A missing
 	// listener is only classified as such on a closed, exact namespace.
-	if errors.Is(err, errSubsystemMissing) || errors.Is(err, errListenerMissing) {
+	if errors.Is(err, errListenerMissing) {
+		return verifySPDKSessions(ctx, r.NQN, "")
+	}
+	if errors.Is(err, errSubsystemMissing) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
 	if current.permitsOnly("") {
-		return nil
+		return verifySPDKSessions(ctx, r.NQN, "")
 	}
 	if !current.permitsOnly(r.HostNQN) {
 		return fmt.Errorf("unexpected SPDK ACL for %s", r.NQN)
@@ -61,7 +64,7 @@ func (s *SPDKBackend) RevokeHost(ctx context.Context, r Revocation) error {
 	if !current.permitsOnly("") {
 		return fmt.Errorf("SPDK target %s still permits access", r.NQN)
 	}
-	return nil
+	return verifySPDKSessions(ctx, r.NQN, "")
 }
 
 var kernelPartitionPath = regexp.MustCompile(`^(/dev/nvme[0-9]+n1)p[1-9][0-9]*$`)
@@ -89,31 +92,22 @@ func (k *KernelBackend) RevokeHost(ctx context.Context, r Revocation) error {
 	if err := k.checkExport(ctx, r.NQN, r.Volume.BackendVolumeID, r.PortalIP, r.PortalPort, nil, true); err != nil {
 		return err
 	}
-	hosts := filepath.Join(subsystem, "allowed_hosts")
-	entries, err := os.ReadDir(hosts)
+	host, err := kernelAuthorizedHost(subsystem)
 	if err != nil {
 		return err
 	}
-	if len(entries) == 0 {
-		return nil
-	}
-	if len(entries) != 1 || entries[0].Name() != r.HostNQN || !kernelLinkMatches(filepath.Join(hosts, r.HostNQN), filepath.Join(nvmetPath, "hosts", r.HostNQN)) {
+	if host != "" && host != r.HostNQN {
 		return fmt.Errorf("unexpected kernel ACL for %s", r.NQN)
 	}
-	// Disconnect controllers before removing the one verified host. An
-	// interrupted unlink is retryable without reconnecting any host.
 	if err := os.Remove(link); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if err := os.Remove(filepath.Join(hosts, r.HostNQN)); err != nil && !os.IsNotExist(err) {
-		return err
+	if host != "" {
+		if err := os.Remove(filepath.Join(subsystem, "allowed_hosts", host)); err != nil {
+			return err
+		}
 	}
-	entries, err = os.ReadDir(hosts)
-	if err != nil {
-		return err
-	}
-	if len(entries) != 0 {
-		return fmt.Errorf("kernel target %s still permits access", r.NQN)
-	}
-	return k.checkExport(ctx, r.NQN, r.Volume.BackendVolumeID, r.PortalIP, r.PortalPort, nil, true)
+	// A controller may outlive its ACL. Retire this subsystem instance
+	// even on a retry that finds the old link already gone.
+	return k.UnexportVolume(ctx, r.NQN)
 }

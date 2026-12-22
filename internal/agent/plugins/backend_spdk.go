@@ -562,36 +562,57 @@ func (s *SPDKBackend) ExportVolume(ctx context.Context, name, blockPath, ip stri
 	return nqn, nil
 }
 
+// A closed ACL only excludes new connections. Account for controllers and
+// their queue pairs separately, including on retries after a lost reply.
+func verifySPDKSessions(ctx context.Context, nqn, host string) error {
+	var controllers []struct {
+		ID   uint16 `json:"cntlid"`
+		Host string `json:"hostnqn"`
+	}
+	if err := CallSPDKRPCContext(ctx, "nvmf_subsystem_get_controllers", &controllers, nqn); err != nil {
+		return err
+	}
+	if controllers == nil {
+		return fmt.Errorf("missing SPDK controller inventory for %s", nqn)
+	}
+	ids := make(map[uint16]bool, len(controllers))
+	for _, c := range controllers {
+		if host == "" || c.Host != host || c.ID == 0 || ids[c.ID] {
+			return fmt.Errorf("unverified controller %d on %s", c.ID, nqn)
+		}
+		ids[c.ID] = true
+	}
+	var queues []struct {
+		ID uint16 `json:"cntlid"`
+	}
+	if err := CallSPDKRPCContext(ctx, "nvmf_subsystem_get_qpairs", &queues, nqn); err != nil {
+		return err
+	}
+	if queues == nil {
+		return fmt.Errorf("missing SPDK queue inventory for %s", nqn)
+	}
+	for _, q := range queues {
+		if !ids[q.ID] {
+			return fmt.Errorf("unverified queue for controller %d on %s", q.ID, nqn)
+		}
+	}
+	return nil
+}
+
 func (s *SPDKBackend) ReconcileHostAccess(ctx context.Context, nqn, hostNQN string) error {
 	current, err := s.inspectExport(ctx, nqn)
 	if err != nil {
 		return err
 	}
 	if current.permitsOnly(hostNQN) {
-		return nil
+		return verifySPDKSessions(ctx, nqn, hostNQN)
 	}
-	if *current.AllowAnyHost {
-		if err := CallSPDKRPCContext(ctx, "nvmf_subsystem_allow_any_host", nil, nqn, "-d"); err != nil {
-			return err
-		}
+	// Only the deleting attachment can revoke an existing grant.
+	if !current.permitsOnly("") {
+		return ErrHostPolicy
 	}
-	for _, host := range current.Hosts {
-		// SPDK v26.01 disconnects matching controllers during remove_host.
-		if err := CallSPDKRPCContext(ctx, "nvmf_subsystem_remove_host", nil, nqn, host.NQN); err != nil {
-			return err
-		}
-	}
-	if *current.AllowAnyHost || len(current.Hosts) > 0 {
-		current, err = s.inspectExport(ctx, nqn)
-		if err != nil {
-			return err
-		}
-		if !current.permitsOnly("") {
-			return fmt.Errorf("could not verify SPDK host revocation for %s", nqn)
-		}
-	}
-	if hostNQN == "" {
-		return nil
+	if err := verifySPDKSessions(ctx, nqn, ""); err != nil {
+		return err
 	}
 	if err := CallSPDKRPCContext(ctx, "nvmf_subsystem_add_host", nil, nqn, hostNQN); err != nil {
 		return err
@@ -603,7 +624,7 @@ func (s *SPDKBackend) ReconcileHostAccess(ctx context.Context, nqn, hostNQN stri
 	if !current.permitsOnly(hostNQN) {
 		return fmt.Errorf("could not verify exclusive SPDK host access for %s", nqn)
 	}
-	return nil
+	return verifySPDKSessions(ctx, nqn, hostNQN)
 }
 
 // OpenForCleanup may start the daemon and reattach an already verified
@@ -640,6 +661,9 @@ func (s *SPDKBackend) UnexportVolume(ctx context.Context, nqn string) error {
 		return fmt.Errorf("SPDK target %s has unverified storage or active access", nqn)
 	}
 	if _, err := s.validateSubsystem(sub); err != nil && !errors.Is(err, errListenerMissing) {
+		return err
+	}
+	if err := verifySPDKSessions(ctx, nqn, ""); err != nil {
 		return err
 	}
 	deleteErr := CallSPDKRPCContext(ctx, "nvmf_delete_subsystem", nil, nqn)

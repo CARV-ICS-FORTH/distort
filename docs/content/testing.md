@@ -43,19 +43,19 @@ sidecars or Kubernetes garbage collection.
 
 ## P0 storage safety coverage
 
-The 17 December 2026 development checkout has host coverage through P0-09.
+The 22 December 2026 development checkout has host coverage through P0-10.
 The following commands reproduce the focused selection without a cluster.
 Run `make test` first to install the pinned envtest assets.
 
 ```bash
 KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)"
 export KUBEBUILDER_ASSETS
-go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|34|35|37|42)' ./internal/agent/... ./internal/controller ./internal/csi
+go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|34|35|36|37|42)' ./internal/agent/... ./internal/controller ./internal/csi
 go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F26 || F27 || F29 || F32 || F33 || F34 || F37'
 ```
 
-Check for a pass on `TestF30F31ConditionalDelete/envtest`. Without the
-assets it skips. The controller selection ran 18 specs on this checkout.
+Check for passes on `TestF30F31ConditionalDelete/envtest` and
+`TestF36TakeoverBarrier`. Both skip without the assets. The controller selection ran 18 specs on this checkout.
 F26 and F27 share one spec. A skipped case or empty selection leaves its
 gate open.
 
@@ -70,17 +70,20 @@ gate open.
 | [P0-07 · F33](/local-testing/#p0-07-cold-spdk-cleanup-checks) | Cold restart, store verification, partial cleanup and retained capacity | Last-volume deletion, independent reload, sibling checksum, F5 and F17 |
 | [P0-08 · F34, F37](/local-testing/#p0-08-backend-and-capacity-checks) | Concurrent backend and capacity decisions, lost replies, UID changes, migration and preflight checks | Manager processes during handoff, actual driver calls and verified cleanup |
 | [P0-09 · F35](/local-testing/#p0-09-staging-mount-checks) | Mount identity and rollback, cancellation, concurrent RPCs and a separate private tmpfs test | Kubelet propagation, host sentinel, Pod mounts and remount after CSI restart |
+| [P0-10 · F36](/local-testing/#p0-10-single-writer-takeover) | Two-client takeover barrier, restart, stale success, simulated SPDK session and kernel subsystem checks | Ordered F25 and F36 traces, rejected I/O and reconnect, verified data and final teardown |
 
 ## Reproducing a known finding
 
 Use the test's actual selector. The host cases above run in the normal
 suite. `make test-regression FINDING=...` enables tests that explicitly
 use the host known-failure guard. It does not filter ordinary Go tests by
-name. F25 remains a separate guarded two-node takeover test. Run it only
-after the lab checks below pass.
+name. F25 and F36 are separate guarded takeover cases. Use a clean,
+smoke-tested lab for each [backend experiment](/local-testing/#p0-10-single-writer-takeover).
+Select one command per fixture.
 
 ```bash
-make test-e2e-regression FINDING=F25
+make test-e2e-regression FINDING=F25  # SPDK
+make test-e2e-regression FINDING=F36  # kernel
 ```
 
 Capture the failing assertion and its fixture before changing code.
@@ -158,7 +161,7 @@ for the expanded failure cases and pending reruns on the candidate build.
 | F22 (resolved) | Behavior-focused controller, CSI, agent, plugin, contract, and E2E suites | Entire suite |
 | F23 (resolved) | Structured logging and bounded reconciler helpers remain lint-clean | `make lint`, required by `make test-suite` |
 | F24 (resolved) | Documentation version matches the `go.mod` directive | Repository contract |
-| F25 (fix implemented; hardware rerun pending) | A single-writer volume cannot be concurrently attached read-write on two nodes; publish/unpublish and stale-owner recovery are idempotent | CSI controller + two-node E2E |
+| F25 (SPDK lab rerun pending) | A single-writer volume cannot be concurrently attached read-write on two nodes; publish/unpublish and stale-owner recovery are idempotent | CSI controller + two-node E2E |
 
 ## Historical lab results
 

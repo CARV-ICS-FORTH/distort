@@ -51,9 +51,7 @@ func TestF32SPDKRevocation(t *testing.T) {
 
 func TestF32KernelRevocation(t *testing.T) {
 	ctx := t.Context()
-	old := nvmetPath
-	nvmetPath = t.TempDir()
-	t.Cleanup(func() { nvmetPath = old })
+	fakeKernelTarget(t)
 	disk := installFakePartedDisk(t)
 	disk.devicePath = "/dev/nvme8n1"
 	disk.initialized = true
@@ -62,7 +60,7 @@ func TestF32KernelRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &KernelBackend{}
+	b := (&KernelBackend{}).ForAllocation(id, "192.0.2.10", 4420, "")
 	nqn, err := b.ExportVolume(ctx, id.VolumeName, id.BackendVolumeID, "192.0.2.10", 4420, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -93,13 +91,41 @@ func TestF32KernelRevocation(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(hosts, r.HostNQN)); err != nil {
 		t.Fatal(err)
 	}
+	remove := removeKernelGroup
+	for _, failPath := range []string{filepath.Join(nvmetPath, "subsystems", nqn, "namespaces", "1"), filepath.Join(nvmetPath, "subsystems", nqn)} {
+		removeKernelGroup = func(path string) error {
+			if path == failPath {
+				return os.ErrPermission
+			}
+			return remove(path)
+		}
+		if err := b.RevokeHost(ctx, r); err == nil {
+			t.Fatal("accepted incomplete subsystem retirement")
+		}
+		if err := b.ReconcileHostAccess(ctx, nqn, "replacement"); err == nil {
+			t.Fatal("granted during incomplete retirement")
+		}
+	}
+	removeKernelGroup = remove
 	for range 2 {
 		if err := b.RevokeHost(ctx, r); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if entries, err := os.ReadDir(hosts); err != nil || len(entries) != 0 {
-		t.Fatalf("access not revoked: %v %v", entries, err)
+	if _, err := os.Lstat(filepath.Dir(hosts)); !os.IsNotExist(err) {
+		t.Fatalf("old subsystem survived: %v", err)
+	}
+	if _, err := b.ExportVolume(ctx, id.VolumeName, id.BackendVolumeID, b.portalIP, b.portalPort, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ReconcileHostAccess(ctx, nqn, "replacement"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RevokeHost(ctx, r); err == nil {
+		t.Fatal("stale revoke removed replacement")
+	}
+	if err := b.ReconcileHostAccess(ctx, nqn, "replacement"); err != nil {
+		t.Fatal(err)
 	}
 	if len(disk.partitions) != 1 {
 		t.Fatal("detach destroyed storage")
@@ -120,5 +146,61 @@ func TestF32KernelUnexportNeedsVisibleInventory(t *testing.T) {
 	}
 	if err := b.UnexportVolume(t.Context(), nqn); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestF36SPDKDrainBeforeGrant(t *testing.T) {
+	for _, tc := range []struct{ name, controllers, queues string }{
+		{"old controller", `[{"cntlid":1,"hostnqn":"A"}]`, "[]"},
+		{"orphan queue", "[]", `[{"cntlid":1,"qid":0}]`},
+		{"unknown controller", "[{}]", "[]"},
+		{"missing inventory", "null", "[]"},
+		{"missing queues", "[]", "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, log := f28Target(t)
+			r := Revocation{Volume: b.id, NQN: volumeidentity.NQN(b.id.VolumeName), HostNQN: "A", PortalIP: b.portalIP, PortalPort: b.portalPort}
+			t.Setenv("SUBS", strings.Replace(f28Subsystem(f28NS, f28Listener), `"hosts":[]`, `"hosts":[{"nqn":"A"}]`, 1))
+			t.Setenv("LOSE_REVOKE", "yes")
+			if err := b.RevokeHost(t.Context(), r); err == nil {
+				t.Fatal("lost remove reply accepted")
+			}
+			removed := "nvmf_subsystem_remove_host " + r.NQN + " A\n"
+			t.Setenv("CONTROLLERS", tc.controllers)
+			t.Setenv("QPAIRS", tc.queues)
+			t.Setenv("AUTHORIZED", strings.Replace(f28Subsystem(f28NS, f28Listener), `"hosts":[]`, `"hosts":[{"nqn":"B"}]`, 1))
+			if err := b.RevokeHost(t.Context(), r); err == nil {
+				t.Error("closed ACL accepted as proof of session drain")
+			}
+			if err := b.ReconcileHostAccess(t.Context(), r.NQN, "B"); err == nil {
+				t.Error("granted B before verified drain")
+			}
+			if calls, err := os.ReadFile(log); err != nil || string(calls) != removed {
+				t.Fatalf("premature mutation %s: %v", calls, err)
+			}
+			t.Setenv("CONTROLLERS", "[]")
+			t.Setenv("QPAIRS", "[]")
+			if err := b.RevokeHost(t.Context(), r); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.ReconcileHostAccess(t.Context(), r.NQN, "B"); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("CONTROLLERS", `[{"cntlid":2,"hostnqn":"B"}]`)
+			t.Setenv("QPAIRS", `[{"cntlid":2,"qid":0}]`)
+			if err := b.ReconcileHostAccess(t.Context(), r.NQN, "B"); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("CONTROLLERS", `[{"cntlid":2,"hostnqn":"A"}]`)
+			if err := b.ReconcileHostAccess(t.Context(), r.NQN, "B"); err == nil {
+				t.Fatal("ignored stale controller after restart")
+			}
+			if err := b.RevokeHost(t.Context(), r); err == nil {
+				t.Fatal("late A revoke accepted B")
+			}
+			if calls, err := os.ReadFile(log); err != nil || string(calls) != removed+"nvmf_subsystem_add_host "+r.NQN+" B\n" {
+				t.Fatalf("unexpected mutations %s: %v", calls, err)
+			}
+		})
 	}
 }

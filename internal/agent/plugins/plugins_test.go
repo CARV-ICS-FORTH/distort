@@ -49,60 +49,71 @@ func TestBuiltInPluginsAreRegistered(t *testing.T) {
 	}
 }
 
-func TestKernelHostAccessRevokesOldHostBeforeAuthorizingReplacement(t *testing.T) {
-	oldNVMetPath := nvmetPath
+func fakeKernelTarget(t *testing.T) {
+	t.Helper()
+	old, remove := nvmetPath, removeKernelGroup
 	nvmetPath = t.TempDir()
-	t.Cleanup(func() { nvmetPath = oldNVMetPath })
-	nqn := "nqn.test:kernel-fencing"
+	t.Cleanup(func() { nvmetPath, removeKernelGroup = old, remove })
+	removeKernelGroup = func(path string) error {
+		if !strings.HasPrefix(path, nvmetPath+"/") {
+			t.Fatalf("unexpected configfs removal %s", path)
+		}
+		if _, err := os.Lstat(path); err != nil {
+			return err
+		}
+		if filepath.Base(path) == "1" && !configValueMatches(filepath.Join(path, "enable"), "0") {
+			t.Fatal("removed enabled namespace")
+		}
+		return os.RemoveAll(path)
+	}
+	if err := os.Mkdir(filepath.Join(nvmetPath, "hosts"), 0755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestF36KernelHostAccessRequiresVerifiedDetach(t *testing.T) {
+	fakeKernelTarget(t)
+	id := VolumeIdentity{VolumeName: "kernel-fencing", BackendVolumeID: "/dev/nvme0n1p2"}
+	backend := (&KernelBackend{}).ForAllocation(id, "192.0.2.10", 4420, "")
+	nqn, err := backend.ExportVolume(t.Context(), id.VolumeName, id.BackendVolumeID, backend.portalIP, backend.portalPort, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	subsystemPath := filepath.Join(nvmetPath, "subsystems", nqn)
 	allowedHostsPath := filepath.Join(subsystemPath, "allowed_hosts")
-	portSubsystemsPath := filepath.Join(nvmetPath, "ports", "1", "subsystems")
-	for _, path := range []string{allowedHostsPath, portSubsystemsPath, filepath.Join(nvmetPath, "hosts")} {
-		if err := os.MkdirAll(path, 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
 	if err := os.WriteFile(filepath.Join(subsystemPath, "attr_allow_any_host"), []byte("1"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(subsystemPath, filepath.Join(portSubsystemsPath, nqn)); err != nil {
-		t.Fatal(err)
-	}
-
-	backend := &KernelBackend{}
 	firstHost := "nqn.2026-01.io.distort:host-11111111111111111111111111111111"
 	secondHost := "nqn.2026-01.io.distort:host-22222222222222222222222222222222"
-	for _, host := range []string{firstHost, secondHost, ""} {
-		if err := backend.ReconcileHostAccess(context.Background(), nqn, host); err != nil {
-			t.Fatalf("reconciling host %q: %v", host, err)
-		}
-		entries, err := os.ReadDir(allowedHostsPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if host == "" && len(entries) != 0 {
-			t.Fatalf("revocation retained allowed hosts: %#v", entries)
-		}
-		if host != "" && (len(entries) != 1 || entries[0].Name() != host) {
-			t.Fatalf("allowed hosts after reconciling %q: %#v", host, entries)
-		}
-		if _, err := os.Lstat(filepath.Join(portSubsystemsPath, nqn)); err != nil {
-			t.Fatalf("subsystem port link was not restored: %v", err)
-		}
+	if err := backend.ReconcileHostAccess(t.Context(), nqn, firstHost); err == nil {
+		t.Fatal("granted through unrestricted access")
 	}
-	allowAny, err := os.ReadFile(filepath.Join(subsystemPath, "attr_allow_any_host"))
-	if err != nil || strings.TrimSpace(string(allowAny)) != "0" {
-		t.Fatalf("allow-any-host remains enabled: value=%q err=%v", allowAny, err)
-	}
-	linkPath := filepath.Join(portSubsystemsPath, nqn)
-	if err := os.Remove(linkPath); err != nil {
+	if err := os.WriteFile(filepath.Join(subsystemPath, "attr_allow_any_host"), []byte("0"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := backend.ReconcileHostAccess(context.Background(), nqn, ""); err != nil {
-		t.Fatalf("reconciling already exact access after link loss: %v", err)
+	for range 2 {
+		if err := backend.ReconcileHostAccess(t.Context(), nqn, firstHost); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if !kernelLinkMatches(linkPath, subsystemPath) {
-		t.Fatal("exact host access reconciliation did not restore the missing port link")
+	for _, host := range []string{secondHost, ""} {
+		if err := backend.ReconcileHostAccess(t.Context(), nqn, host); err == nil {
+			t.Fatal("bypassed explicit revoke")
+		}
+	}
+	link := filepath.Join(allowedHostsPath, firstHost)
+	if !kernelLinkMatches(link, filepath.Join(nvmetPath, "hosts", firstHost)) {
+		t.Fatal("lost original host")
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(nvmetPath, "hosts", secondHost), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.ReconcileHostAccess(t.Context(), nqn, firstHost); err == nil {
+		t.Fatal("accepted wrong symlink target")
 	}
 }
 
@@ -878,6 +889,8 @@ func f28Target(t *testing.T) (*SPDKBackend, string) {
 case "$1" in
   rpc_get_methods) echo '[]'; exit ;;
   nvmf_get_transports) echo '[{"trtype":"RDMA"}]'; exit ;;
+  nvmf_subsystem_get_controllers) echo "${CONTROLLERS:-[]}"; exit ;;
+  nvmf_subsystem_get_qpairs) echo "${QPAIRS:-[]}"; exit ;;
   nvmf_get_subsystems)
     if [ -f "$STATE" ]; then cat "$STATE"; else echo "$SUBS"; fi
     exit ;;
@@ -893,7 +906,9 @@ case "$1" in
   nvmf_subsystem_add_ns)
     echo "$NO_LISTENER" > "$STATE"
     if [ "${LOSE_RESPONSE:-}" = yes ]; then exit 9; fi ;;
-  nvmf_subsystem_add_listener|nvmf_subsystem_remove_host) echo "$HEALTHY" > "$STATE" ;;
+  nvmf_subsystem_add_listener|nvmf_subsystem_remove_host)
+    echo "$HEALTHY" > "$STATE"
+    if [ "$1" = nvmf_subsystem_remove_host ] && [ "${LOSE_REVOKE:-}" = yes ]; then exit 9; fi ;;
   nvmf_subsystem_allow_any_host) ;;
   nvmf_subsystem_add_host) echo "$AUTHORIZED" > "$STATE" ;;
   *) exit 8 ;;
@@ -1045,6 +1060,16 @@ func TestF28SPDKHostAccess(t *testing.T) {
 		return strings.Replace(f28Subsystem(f28NS, f28Listener), `"hosts":[]`, `"hosts":[{"nqn":"`+host+`"}]`, 1)
 	}
 	t.Setenv("SUBS", strings.Replace(withHost("old"), "false", "true", 1))
+	if err := target.ReconcileHostAccess(t.Context(), nqn, "new"); !errors.Is(err, ErrHostPolicy) {
+		t.Fatalf("replaced unrestricted ACL: %v", err)
+	}
+	t.Setenv("SUBS", withHost("old"))
+	if err := target.ReconcileHostAccess(t.Context(), nqn, "new"); !errors.Is(err, ErrHostPolicy) {
+		t.Fatalf("replaced existing owner: %v", err)
+	}
+	if err := target.RevokeHost(t.Context(), Revocation{Volume: target.id, NQN: nqn, HostNQN: "old", PortalIP: target.portalIP, PortalPort: target.portalPort}); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("AUTHORIZED", withHost("new"))
 	for range 2 {
 		if err := target.ReconcileHostAccess(t.Context(), nqn, "new"); err != nil {
@@ -1052,7 +1077,7 @@ func TestF28SPDKHostAccess(t *testing.T) {
 		}
 	}
 	calls, err := os.ReadFile(log)
-	want := []string{"nvmf_subsystem_allow_any_host " + nqn + " -d", "nvmf_subsystem_remove_host " + nqn + " old", "nvmf_subsystem_add_host " + nqn + " new"}
+	want := []string{"nvmf_subsystem_remove_host " + nqn + " old", "nvmf_subsystem_add_host " + nqn + " new"}
 	if err != nil || !slices.Equal(strings.Split(strings.TrimSpace(string(calls)), "\n"), want) {
 		t.Fatalf("unsafe transition %s: %v", calls, err)
 	}
@@ -1062,6 +1087,9 @@ func TestF28SPDKHostAccess(t *testing.T) {
 	}
 	if err := target.CheckExport(t.Context(), nqn, target.id.BackendVolumeID, target.portalIP, 4420, nil); !errors.Is(err, ErrHostPolicy) {
 		t.Fatalf("unexpected host policy: %v", err)
+	}
+	if err := target.RevokeHost(t.Context(), Revocation{Volume: target.id, NQN: nqn, HostNQN: "new", PortalIP: target.portalIP, PortalPort: target.portalPort}); err != nil {
+		t.Fatal(err)
 	}
 	t.Setenv("AUTHORIZED", withHost("other"))
 	if err := target.ReconcileHostAccess(t.Context(), nqn, "replacement"); err == nil {

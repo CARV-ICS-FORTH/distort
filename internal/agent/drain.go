@@ -40,16 +40,15 @@ func (p *PartitionManager) revokeAttachment(ctx context.Context, part *storage.N
 		return fmt.Errorf("backend %s cannot verify host revocation", b.Name())
 	}
 	request := plugins.Revocation{Volume: backendVolumeIdentity(part.Status), NQN: part.Status.NQN, HostNQN: a.Spec.HostNQN, PortalIP: part.Status.PortalIP, PortalPort: part.Status.PortalPort}
+	revoke := func(ctx context.Context) error {
+		if err := p.confirmAttachment(ctx, part, a); err != nil {
+			return err
+		}
+		return revoker.RevokeHost(ctx, request)
+	}
 	if target, ok := b.(cleanupTarget); ok {
 		err := p.withCleanupController(ctx, part, target, func(ctx context.Context, confirm func() error) error {
-			current, err := p.attachmentForPartition(ctx, part)
-			if err != nil {
-				return err
-			}
-			if current == nil || current.UID != a.UID || current.ResourceVersion != a.ResourceVersion {
-				return fmt.Errorf("attachment changed during SPDK recovery")
-			}
-			if err := revoker.RevokeHost(ctx, request); err != nil {
+			if err := revoke(ctx); err != nil {
 				return err
 			}
 			return confirm()
@@ -57,7 +56,10 @@ func (p *PartitionManager) revokeAttachment(ctx context.Context, part *storage.N
 		if err != nil {
 			return err
 		}
-	} else if err := revoker.RevokeHost(ctx, request); err != nil {
+	} else if err := revoke(ctx); err != nil {
+		return err
+	}
+	if err := p.confirmAttachment(ctx, part, a); err != nil {
 		return err
 	}
 	// A lost response leaves the original finalizer for another verified pass.
@@ -119,7 +121,11 @@ func (p *PartitionManager) cancelPendingAttachment(ctx context.Context, part *st
 
 func (p *PartitionManager) drainAttachment(ctx context.Context, part *storage.NVMePartition, a *storage.NVMeVolumeAttachment, backend plugins.TargetBackend) (bool, ctrl.Result, error) {
 	deleting := !part.DeletionTimestamp.IsZero()
-	if a != nil && !a.DeletionTimestamp.IsZero() && controllerutil.ContainsFinalizer(a, attachment.Finalizer) {
+	if a != nil && !a.DeletionTimestamp.IsZero() && !controllerutil.ContainsFinalizer(a, attachment.Finalizer) {
+		// Respect other finalizers. Do not repair or reopen a retired target.
+		return true, ctrl.Result{RequeueAfter: partitionRetryInterval}, nil
+	}
+	if a != nil && !a.DeletionTimestamp.IsZero() {
 		if err := p.revokeAttachment(ctx, part, a, backend); err != nil {
 			result, err := p.waitForCleanup(ctx, part, "RevocationUnverified", err)
 			return true, result, err

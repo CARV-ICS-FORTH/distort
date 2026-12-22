@@ -58,28 +58,38 @@ func TestF30F31ConditionalDelete(t *testing.T) {
 		checkConditionalDelete(t, c, c, true)
 	})
 	t.Run("envtest", func(t *testing.T) {
-		if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-			t.Skip("run make test for API server enforcement")
+		reader, writer := attachmentClients(t)
+		checkConditionalDelete(t, reader, writer, false)
+	})
+}
+
+func attachmentClients(t *testing.T) (client.Client, client.Client) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := storage.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("run make test for API server enforcement")
+	}
+	env := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases")}, ErrorIfCRDPathMissing: true}
+	cfg, err := env.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := env.Stop(); err != nil {
+			t.Error(err)
 		}
-		env := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases")}, ErrorIfCRDPathMissing: true}
-		cfg, err := env.Start()
+	})
+	newClient := func() client.Client {
+		c, err := client.New(cfg, client.Options{Scheme: scheme})
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() {
-			if err := env.Stop(); err != nil {
-				t.Error(err)
-			}
-		})
-		newClient := func() client.Client {
-			c, err := client.New(cfg, client.Options{Scheme: scheme})
-			if err != nil {
-				t.Fatal(err)
-			}
-			return c
-		}
-		checkConditionalDelete(t, newClient(), newClient(), false)
-	})
+		return c
+	}
+	return newClient(), newClient()
 }
 
 func checkConditionalDelete(t *testing.T, reader, writer client.Client, simulated bool) {
@@ -346,4 +356,104 @@ func TestF32PublishDeniedDuringClaimDrain(t *testing.T) {
 	if err := c.Get(ctx, key, after); !apierrors.IsNotFound(err) {
 		t.Fatalf("created pending attachment while draining: %v", err)
 	}
+}
+
+// Two uncached clients exercise the real UID, status and finalizer barriers.
+// The second client drives the provider acknowledgements explicitly.
+func TestF36TakeoverBarrier(t *testing.T) {
+	reader, writer := attachmentClients(t)
+	ctx := t.Context()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := &storage.NVMePartition{ObjectMeta: metav1.ObjectMeta{Name: "f36", Namespace: "default"}, Spec: storage.NVMePartitionSpec{Size: resource.MustParse("64Mi")}}
+	must(writer.Create(ctx, p))
+	id, err := volumeidentity.New(p.Namespace, p.Name, p.UID)
+	must(err)
+	p.Status.State = storage.NVMePartitionStateExported
+	p.Status.VolumeID = id.VolumeHandle
+	must(writer.Status().Update(ctx, p))
+	key := client.ObjectKey{Namespace: p.Namespace, Name: attachment.Name(p.UID)}
+	cs := &ControllerServer{k8sClient: reader, attachmentReadyTimeout: 50 * time.Millisecond, attachmentPollInterval: time.Millisecond}
+	publish := func(node string) (string, error) {
+		resp, err := cs.ControllerPublishVolume(ctx, &csipb.ControllerPublishVolumeRequest{VolumeId: id.VolumeHandle, NodeId: node, VolumeCapability: mountCapability(csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER)})
+		return resp.GetPublishContext()[publishContextAttachmentID], err
+	}
+	read := func() *storage.NVMeVolumeAttachment {
+		var a storage.NVMeVolumeAttachment
+		must(writer.Get(ctx, key, &a))
+		return &a
+	}
+	ack := func(a *storage.NVMeVolumeAttachment, generation int64) {
+		a.Status.ObservedAttachmentID = a.Spec.AttachmentID
+		a.Status.Conditions = []metav1.Condition{{Type: attachment.AccessReadyCondition, Status: metav1.ConditionTrue, ObservedGeneration: generation, Reason: "Verified", Message: "Simulated target readback", LastTransitionTime: metav1.Now()}}
+		must(writer.Status().Update(ctx, a))
+	}
+	reserve := func(a *storage.NVMeVolumeAttachment) {
+		must(attachment.Reserve(ctx, writer, p, a))
+		a.Finalizers = []string{attachment.Finalizer}
+		must(writer.Update(ctx, a))
+	}
+	_, err = publish("a")
+	requireCode(t, err, codes.DeadlineExceeded)
+	a := read()
+	reserve(a)
+	ack(a, a.Generation-1)
+	_, err = publish("a")
+	requireCode(t, err, codes.DeadlineExceeded)
+	ack(a, a.Generation)
+	first, err := publish("a")
+	must(err)
+	a.Annotations[attachment.ForceDetachAnnotation] = "stale"
+	must(writer.Update(ctx, a))
+	_, err = publish("b")
+	requireCode(t, err, codes.FailedPrecondition)
+	t.Logf("1 A uid=%s id=%s retained after stale approval", a.UID, first)
+	a.Annotations[attachment.ForceDetachAnnotation] = "a"
+	must(writer.Update(ctx, a))
+	p.Annotations[attachment.GrantAnnotation] = "previous"
+	must(writer.Update(ctx, p))
+	_, err = publish("b")
+	requireCode(t, err, codes.Aborted)
+	if !read().DeletionTimestamp.IsZero() {
+		t.Fatal("stale reservation authorized forced deletion")
+	}
+	must(attachment.Reserve(ctx, writer, p, a))
+	for range 2 {
+		_, err = publish("b")
+		requireCode(t, err, codes.DeadlineExceeded)
+		held := read()
+		if held.UID != a.UID || held.DeletionTimestamp.IsZero() || len(held.Finalizers) != 1 {
+			t.Fatal("B crossed revocation barrier")
+		}
+	}
+	t.Log("2 A deleting, B blocked across retries")
+	held := read()
+	held.Finalizers = nil
+	must(writer.Update(ctx, held))
+	_, err = publish("b")
+	requireCode(t, err, codes.DeadlineExceeded)
+	b := read()
+	if b.UID == a.UID || b.Spec.AttachmentID == first || b.Spec.NodeID != "b" || b.Annotations[attachment.ForceDetachAnnotation] != "" {
+		t.Fatal("reused previous lifetime")
+	}
+	reserve(b)
+	ack(b, b.Generation)
+	for range 2 {
+		_, err = cs.ControllerUnpublishVolume(ctx, &csipb.ControllerUnpublishVolumeRequest{VolumeId: id.VolumeHandle, NodeId: "a"})
+		must(err)
+		second, err := publish("b")
+		must(err)
+		if second != b.Spec.AttachmentID || read().UID != b.UID {
+			t.Fatal("delayed unpublish changed B")
+		}
+	}
+	t.Logf("3 B uid=%s id=%s survived delayed A unpublish", b.UID, b.Spec.AttachmentID)
+	original := p.DeepCopy()
+	p.Status.NQN = "foreign"
+	must(writer.Status().Update(ctx, p))
+	requireCode(t, cs.waitForAttachmentReady(ctx, key, b, original), codes.Aborted)
 }

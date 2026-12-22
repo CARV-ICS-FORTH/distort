@@ -605,6 +605,52 @@ record the limitation and keep the isolation flags in place.
    remains usable and that unstage waits for the last bind to be removed.
    Repeat for ext4 and XFS on both SPDK and kernel targets.
 
+## P0-10 single-writer takeover
+
+Run the host checks after `make test` has installed envtest assets.
+
+```bash
+KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)"
+export KUBEBUILDER_ASSETS
+go test -count=1 -race -v -run '^TestF(36|32KernelRevocation|28SPDKHostAccess)' ./internal/agent/... ./internal/csi
+```
+
+Check that `TestF36TakeoverBarrier` passed. Two clients use a real API
+server and etcd. The provider acknowledgement is simulated. The other
+tests use a fake agent environment, temporary configfs trees and scripted
+SPDK replies. An outstanding session, unverified queue or failed removal
+must block B. A duplicate request must preserve the correct owner.
+
+### Guarded takeover experiments
+
+**Only in the disposable three-node lab.** These cases deliberately
+keep A writing during controlled revocation. Operational takeover still
+requires [prior administrator fencing](/using/#single-writer-access-and-forced-takeover).
+Use a matching candidate image and a fresh fixture for each backend. Verify
+the device serial and smoke checks before each run. Run
+`make test-e2e-regression FINDING=F25` for SPDK or
+`make test-e2e-regression FINDING=F36` for kernel.
+
+1. Capture the observer sequence, API events and target logs. A syncs
+   numbered records and provides a checksum. The competing request must
+   fail while A can still write.
+2. The test installs `test.distort.io/observe-revocation` on A with the
+   fault injection. This extra finalizer blocks B even after the agent
+   releases its own finalizer. Inspect the provider's closed SPDK ACL,
+   controllers and queue pairs or the absence of the old kernel subsystem.
+3. Require a positive I/O error and explicit NVMe reconnect rejection.
+   A timeout, missing process, generic command error or read-only filesystem
+   is inconclusive. The test must stop with the barrier held. Save the
+   evidence and reset the disposable fixture. Never strip finalizers.
+4. Only after A's Pod has been removed can the observer release the barrier.
+   Require a distinct B UID and ID, exclusive access, original media and
+   filesystem IDs, matching records and a synced B write. Verify detach
+   and inspect the provider after partition cleanup.
+5. Separately repeat with delayed revocation, lost replies and provider
+   restarts. Deliver a delayed A unpublish after B is ready. Remount B and
+   verify both sets of records against the independent checksums. These
+   fault variations still require manual orchestration.
+
 ## Manual end-to-end test
 
 This exercise claims a discovered device, dynamically provisions a volume, writes data, recreates the consumer Pod, and verifies persistence. It uses the kernel target backend; replace `kernel` with `spdk` only after resetting the lab because a physical controller cannot safely switch backends while allocations exist.
@@ -820,7 +866,7 @@ Keep destructive media, VFIO, SPDK, and NVMe-oF assertions in the isolated Vagra
 
 ## Validation history
 
-On 17 December 2026, the Linux host checks through P0-09 passed, including
+On 22 December 2026, the Linux host checks through P0-10 passed, including
 the focused controller and CSI envtest cases. The new hardware scenarios
 remain open. The older lab runs below and in the [test history](/testing/#historical-lab-results)
 predate the remediation work.

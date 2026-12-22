@@ -78,6 +78,7 @@ type PartitionManager struct {
 	APIReader        client.Reader
 	probe            *controllerProbe
 	verifiedBindings sync.Map
+	hostLockDir      string
 }
 
 func (p *PartitionManager) attachmentForPartition(ctx context.Context, partition *storagev1alpha1.NVMePartition) (*storagev1alpha1.NVMeVolumeAttachment, error) {
@@ -99,7 +100,7 @@ func (p *PartitionManager) setAttachmentCondition(ctx context.Context, expected 
 	if err := p.reader().Get(ctx, client.ObjectKeyFromObject(expected), &latest); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if latest.UID != expected.UID || latest.Spec != expected.Spec || !latest.DeletionTimestamp.IsZero() ||
+	if latest.UID != expected.UID || latest.ResourceVersion != expected.ResourceVersion || latest.Spec != expected.Spec || !latest.DeletionTimestamp.IsZero() ||
 		(conditionStatus == metav1.ConditionTrue && !controllerutil.ContainsFinalizer(&latest, attachmentidentity.Finalizer)) {
 		return fmt.Errorf("attachment changed before status update")
 	}
@@ -150,6 +151,12 @@ func (p *PartitionManager) reserveAccess(ctx context.Context, part *storagev1alp
 		live.Status.State != storagev1alpha1.NVMePartitionStateExported {
 		return fmt.Errorf("partition changed before attachment grant")
 	}
+	if previous := live.Annotations[attachmentidentity.GrantAnnotation]; previous != "" && previous != string(a.UID) && controllerutil.ContainsFinalizer(a, attachmentidentity.Finalizer) {
+		return fmt.Errorf("protected attachment conflicts with partition reservation")
+	}
+	if err := p.confirmAttachment(ctx, &live, a); err != nil {
+		return err
+	}
 	if err := attachmentidentity.Reserve(ctx, p.Client, &live, a); err != nil {
 		return err
 	}
@@ -160,30 +167,40 @@ func (p *PartitionManager) reserveAccess(ctx context.Context, part *storagev1alp
 			return err
 		}
 	}
+	if live.Annotations[attachmentidentity.GrantAnnotation] != string(a.UID) ||
+		!controllerutil.ContainsFinalizer(a, attachmentidentity.Finalizer) || authorizedHost(&live, a) == "" {
+		return fmt.Errorf("attachment grant was not persisted")
+	}
+	*part = live
+	return nil
+}
+
+// Re-read both objects around provider mutations. In particular a successful
+// RPC for an older revision cannot release a finalizer or publish readiness.
+func (p *PartitionManager) confirmAttachment(ctx context.Context, part *storagev1alpha1.NVMePartition, a *storagev1alpha1.NVMeVolumeAttachment) error {
 	current, err := p.attachmentForPartition(ctx, part)
 	if err != nil {
 		return err
 	}
-	if current == nil || current.UID != a.UID || current.Spec != a.Spec || authorizedHost(part, current) == "" ||
-		!controllerutil.ContainsFinalizer(current, attachmentidentity.Finalizer) {
-		return fmt.Errorf("attachment changed before host grant")
+	if current == nil || current.UID != a.UID || current.ResourceVersion != a.ResourceVersion || current.Spec != a.Spec {
+		return fmt.Errorf("attachment changed during access reconciliation")
 	}
 	var confirmed storagev1alpha1.NVMePartition
 	if err := p.reader().Get(ctx, client.ObjectKeyFromObject(part), &confirmed); err != nil {
 		return err
 	}
-	if confirmed.UID != part.UID || confirmed.ResourceVersion != live.ResourceVersion || !confirmed.DeletionTimestamp.IsZero() ||
-		confirmed.Annotations[attachmentidentity.GrantAnnotation] != string(a.UID) {
-		return fmt.Errorf("partition reservation changed before host grant")
+	if confirmed.UID != part.UID || confirmed.ResourceVersion != part.ResourceVersion {
+		return fmt.Errorf("partition changed during access reconciliation")
 	}
 	return nil
 }
 
-// Scope SPDK checks to the durable allocation and the currently authorized
+// Scope target checks to the durable allocation and the currently authorized
 // attachment. A later host grant always re-reads the attachment.
 func (p *PartitionManager) exportBackend(ctx context.Context, backend plugins.TargetBackend, part *storagev1alpha1.NVMePartition, ip string, port int) (plugins.TargetBackend, error) {
-	spdk, ok := backend.(*plugins.SPDKBackend)
-	if !ok {
+	spdk, spdkTarget := backend.(*plugins.SPDKBackend)
+	kernel, kernelTarget := backend.(*plugins.KernelBackend)
+	if !spdkTarget && !kernelTarget {
 		return backend, nil
 	}
 	var host string
@@ -195,6 +212,9 @@ func (p *PartitionManager) exportBackend(ctx context.Context, backend plugins.Ta
 		if attachment != nil && controllerutil.ContainsFinalizer(attachment, attachmentidentity.Finalizer) {
 			host = authorizedHost(part, attachment)
 		}
+	}
+	if kernelTarget {
+		return kernel.ForAllocation(backendVolumeIdentity(part.Status), ip, port, host), nil
 	}
 	return spdk.ForAllocation(backendVolumeIdentity(part.Status), ip, port, host), nil
 }
@@ -218,6 +238,9 @@ func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partit
 		if _, err := p.verifyDeviceOwner(ctx, partition, false); err != nil {
 			return err
 		}
+		if err := p.confirmAttachment(ctx, partition, attachment); err != nil {
+			return err
+		}
 	}
 	if err := backend.ReconcileHostAccess(ctx, partition.Status.NQN, desiredHost); err != nil {
 		if attachment != nil && attachment.DeletionTimestamp.IsZero() {
@@ -232,6 +255,9 @@ func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partit
 	if desiredHost == "" {
 		return p.setAttachmentCondition(ctx, attachment,
 			metav1.ConditionFalse, "AttachmentIdentityInvalid", "Attachment volume or host identity does not match the partition")
+	}
+	if err := p.confirmAttachment(ctx, partition, attachment); err != nil {
+		return err
 	}
 	return p.setAttachmentCondition(ctx, attachment,
 		metav1.ConditionTrue, "TargetAccessAuthorized", "Provider target exclusively authorizes the attached node host NQN")
@@ -743,6 +769,13 @@ func (p *PartitionManager) reconcileExportedPartition(
 		err := checker.CheckExport(ctx, partition.Status.NQN, partition.Status.BackendVolumeID,
 			portalIP, partition.Status.PortalPort, partition.Spec.TargetOptions)
 		if err != nil && !errors.Is(err, plugins.ErrHostPolicy) {
+			if a, readErr := p.attachmentForPartition(ctx, partition); readErr != nil {
+				return true, ctrl.Result{}, readErr
+			} else if a != nil && validAttachmentRef(partition, a) && a.DeletionTimestamp.IsZero() && a.Status.ObservedAttachmentID != "" {
+				if failure := p.setAttachmentCondition(ctx, a, metav1.ConditionFalse, "ExportUnverified", err.Error()); failure != nil {
+					return true, ctrl.Result{}, failure
+				}
+			}
 			if plugins.IsExportObservationError(err) {
 				log.FromContext(ctx).Error(err, "Export health could not be observed; retrying without mutation", "nqn", partition.Status.NQN)
 				return true, ctrl.Result{RequeueAfter: partitionRetryInterval}, nil
@@ -874,6 +907,15 @@ func (p *PartitionManager) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	serial := partition.Spec.ParentDeviceSerialNumber
 	unlock := lockController("serial/" + serial)
 	defer unlock()
+	// A replacement agent can overlap the old process during rollout.
+	// Serialize export repair, grants, detach and teardown on shared /dev.
+	if p.hostLockDir != "" {
+		lock, err := lockHostSerial(p.hostLockDir, "access", serial)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		defer func() { _ = lock.Close() }()
+	}
 	// Another reconcile may have finished, or the object may have been
 	// replaced, while this request waited for a sibling partition.
 	var current storagev1alpha1.NVMePartition
@@ -955,6 +997,7 @@ func (p *PartitionManager) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 // SetupWithManager sets up the controller with the Manager.
 func (p *PartitionManager) SetupWithManager(mgr ctrl.Manager) error {
+	p.hostLockDir = "/dev"
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&storagev1alpha1.NVMePartition{}).
 		Watches(&storagev1alpha1.NVMeDeviceClaim{}, handler.EnqueueRequestsFromMapFunc(p.partitionsForClaim)).

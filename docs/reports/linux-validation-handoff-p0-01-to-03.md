@@ -1,14 +1,37 @@
-# Linux validation handoff for P0-01 through P0-09
+# Linux validation handoff for P0-01 through P0-10
 
-**17 December 2026.** The local `dev` branch contains P0-01 through P0-08. P0-09 is in the working tree. Checking out `02749b6` alone omits the CSI mount changes. See the [implementation and evidence table](p0-remediation-plan.md#implementation-and-evidence) for the commit sequence and remaining gates.
+**22 December 2026.** The local `dev` branch contains P0-01 through P0-09. P0-10 is in the working tree. Checking out `46547fa` alone omits the takeover changes. See the [implementation and evidence table](p0-remediation-plan.md#implementation-and-evidence) for the commit sequence and remaining gates.
 
-- **Next development task** is [P0-10](p0-remediation-plan.md#p0-10-single-writer-takeover). Start with F36 locally. Keep F25 in the guarded lab.
+- **Next development task** is [P0-11](p0-remediation-plan.md#p0-11-recovery-acceptance). Start F44 with simulated storage. Design the F50 restoration runbook before any live experiment.
 - **Host-only validation** starts at [section 2](#2-run-native-checks-on-amd64-linux). It requires no cluster. The focused race run passed, including the F30/F31 API subtest. The P0-08 race run passed all 13 selected controller specs.
-- **Hardware sign-off** remains open for all nine packages. Sections 3–5 require the guarded disposable lab. Use a clean candidate containing P0-09 and record the actual commit and image ID. Check the target CPU compatibility issue under P0-04 first.
+- **Hardware sign-off** remains open for all ten packages. Sections 3–5 require the guarded disposable lab. Use a clean candidate containing P0-10 and record the actual commit and image ID. Check the target CPU compatibility issue under P0-04 first.
 
 ## Local validation record
 
-### P0-09 working tree
+### P0-10 working tree
+
+The baseline F36 kernel test failed with `granted through unrestricted access`.
+The simulated SPDK trace included `nvmf_subsystem_add_host` for B while an old
+controller, orphan queue or incomplete inventory remained. The corrected
+race run passed the following checks.
+
+- Two independent envtest clients held A through stale approval and repeated
+  B requests. Only after simulated provider acknowledgement could B get a
+  new UID and ID. Delayed A unpublishes preserved B.
+- Restarted agent fixtures held the finalizer across a lost response and
+  a surviving session. A changed partition version prevented a late success.
+  An export observation failure cleared prior readiness.
+- Scripted SPDK and temporary configfs tests covered session inventories,
+  unexpected hosts, wrong symlinks, interrupted removal and retries.
+  The kernel fixture models group removal with regular files.
+
+One network-disabled, read-only `kampia99/distort:0.5.0` container confirmed
+the installed CLI accepts the subsystem NQN for both controller and queue
+queries. No live RPC, device, RDMA I/O or cluster was used. Both guarded
+cases compiled. The [takeover procedure](../content/local-testing.md#p0-10-single-writer-takeover)
+still requires live evidence.
+
+### P0-09 at `46547fa`
 
 The baseline F35 test recorded one bind attempt and `OK` for an ordinary
 directory. After the fix it recorded zero attempts and `FailedPrecondition`.
@@ -203,9 +226,10 @@ git status --short > "$RUN_DIR/checkout.txt"
 run_logged host make test-ci
 KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)"
 export KUBEBUILDER_ASSETS
-run_logged focused go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|34|35|37|42)' ./internal/agent/... ./internal/controller ./internal/csi
+run_logged focused go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|34|35|36|37|42)' ./internal/agent/... ./internal/controller ./internal/csi
 run_logged api go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F26 || F27 || F29 || F32 || F33 || F34 || F37'
 grep -F -- '--- PASS: TestF30F31ConditionalDelete/envtest ' "$RUN_DIR/focused.log"
+grep -F -- '--- PASS: TestF36TakeoverBarrier ' "$RUN_DIR/focused.log"
 grep -E 'Ran [1-9][0-9]* of [0-9]+ Specs' "$RUN_DIR/api.log"
 git diff --check
 ```
@@ -311,6 +335,13 @@ Require two passing backend specs and eight completed cycles in total. Each back
 | [F34 and F37 reservations](../content/local-testing.md#p0-08-backend-and-capacity-checks) | Capture device versions, manager handoff, backend calls and rounded capacity through delayed cleanup. |
 | [F35 staging mount integrity](../content/local-testing.md#p0-09-staging-mount-checks) | Capture both mount tables and RPC results. Confirm no writes to the host directory, then restage, restart CSI and verify checksums. |
 
+**E. P0-10 ordered takeover.** Run each [guarded case](../content/local-testing.md#p0-10-single-writer-takeover)
+on its own clean fixture after smoke checks. Select F25 for SPDK and F36
+for kernel. Save the numbered observer trace, API events, provider state,
+old I/O and reconnect errors, attachment UIDs, media and filesystem IDs,
+checksums and final inventory. Stop if the observer barrier remains.
+Preserve diagnostics before resetting the disposable fixture.
+
 ## 5. Separate fault runs and sign-off
 
 Use independent disposable fixtures and synthetic data. These cases need controlled injection and observation beyond the automated suite. Capture evidence before restoring each fault.
@@ -321,6 +352,7 @@ Use independent disposable fixtures and synthetic data. These cases need control
 | F27 missing media, replacement identity, Linux renumbering or delayed SPDK examination | No new access, wipe, store creation or substitute volume while unverified. Restore original media and confirm original identifiers and data. A path change requires matching stable IDs. |
 | F27 interrupted creation or lost API response | One allocation at most. Unknown outcomes keep the reservation. Recovery uses the exact verified result. |
 | F26 slow disk, I/O failure, cancellation, lost completion response or PVC deletion during initialization | No publication until verification is durable. No concurrent passes. Cleanup waits for the writer. Compare adjacent data and namespace 2 before reset. |
+| F25 and F36 delayed or lost revocation, provider restart and delayed A unpublish | B stays blocked during uncertainty. Repeat after grant, verify B alone retains access and remount to check both writers’ acknowledged records. |
 | Agent restart during initialization and again after synced writes | Only a verified never-published allocation may resume clearing. After exposure, preserve data, filesystem UUID and completion duration. Missing controller inventory must block writes. Record blocked recovery separately from successful recovery. |
 
 **On failure, stop before the next reset.** Save `make test-env-logs`, `make test-env-status`, events, current and previous agent logs where available, and `kubectl get nvmedevices,nvmedeviceclaims,nvmepartitions,nvmevolumeattachments -A -o yaml` from the guarded lab. Capture before/after UIDs, PCI/driver state, backend call traces, hashes and timings during the run because test cleanup can remove objects. Never force-remove finalizers or edit identity fields to bypass a failure.
