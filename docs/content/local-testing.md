@@ -651,6 +651,67 @@ the device serial and smoke checks before each run. Run
    verify both sets of records against the independent checksums. These
    fault variations still require manual orchestration.
 
+## P0-11 recovery checks
+
+After `make test`, run the host cases without a cluster.
+
+```bash
+KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)"
+export KUBEBUILDER_ASSETS
+go test -count=1 -race -v -run '^TestF(44|50)' ./internal/agent ./internal/csi ./internal/recovery ./cmd/distort-recovery
+go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter=F50
+```
+
+Require both backend subtests of `TestF44RecoverAcknowledgedWrites`,
+`TestF44ProviderOutage`, the F50 snapshot and decoder tests and one F50
+controller spec. The agent uses temporary files, in-memory receipts and
+simulated hardware. Envtest exercises placement and replacement UIDs with
+synthetic media. These runs cannot establish durability across power loss.
+
+### Guarded recovery experiments
+
+**Manual, disposable three-node lab only.** Review the [recovery runbook](/recovery/)
+with the storage and control-plane owners before the first experiment.
+Confirm the serial, candidate image and smoke checks on a fresh fixture
+for each row and backend. Keep the lab isolated from real storage.
+
+1. For F44, provision two volumes on one provider. From a remote consumer,
+   append checksummed records tagged with partition UID and sequence. Sync
+   each record. Have an observer outside the lab durably record each
+   successful acknowledgement and its digest. Capture the identities in
+   the runbook and a clean baseline for both volumes.
+2. Interrupt one component at a time during writes, during restoration of
+   the export and during cleanup. For cleanup, detach and delete only a
+   disposable third volume. Preserve the two witnesses. Set a deadline
+   before each fault, observe past the 45-second heartbeat window for a
+   stopped reporter and record blocked, retried and failed operations.
+
+| Fault | Evidence to collect before restoring the original provider |
+|---|---|
+| Stop the SPDK target or interrupt the kernel export | Target logs, namespace and listener state, host policy and agent retry conditions |
+| Stop the provider agent | Last heartbeat, attachment UID and observations before and after expiry |
+| Halt the provider VM | API events, outstanding syncs, driver and boot identity on return |
+| Isolate the storage link while preserving management | RDMA conditions, consumer errors, outstanding sessions and reconnect attempts |
+
+3. Require no replacement, format, second writer, false success, premature
+   finalizer removal or released reservation during uncertainty. A fresh
+   heartbeat cannot prove that I/O succeeded. Capture API state, logs and
+   timings before intervening. Keep fences in place on ambiguous identity.
+4. Restore the original component. Verify physical and export identities,
+   ownership, both filesystem UUIDs, reservation totals and the cleanup
+   result. Check filesystem integrity on a copy. Remount and verify every
+   acknowledged record on its own volume against the independent log.
+   Report unacknowledged writes separately. Repeat verification and save
+   elapsed recovery time, manual steps and diagnostics before any reset.
+5. For F50 use a separate isolated control-plane and media copy. Follow the
+   runbook for a consistent restore and then independent stale cases with
+   an extra allocation, a deleted volume, same-name replacement, missing
+   store, stale claim and conflicting reservation. Compare twice while
+   frozen. Require quarantine before mutation in each stale case. Rehearse
+   rollback while stopped. For the consistent case verify original data,
+   exclusive access and capacity after controlled return. Preserve both
+   inventories, reports, decisions, checksums and unresolved items.
+
 ## Manual end-to-end test
 
 This exercise claims a discovered device, dynamically provisions a volume, writes data, recreates the consumer Pod, and verifies persistence. It uses the kernel target backend; replace `kernel` with `spdk` only after resetting the lab because a physical controller cannot safely switch backends while allocations exist.
@@ -866,7 +927,7 @@ Keep destructive media, VFIO, SPDK, and NVMe-oF assertions in the isolated Vagra
 
 ## Validation history
 
-On 22 December 2026, the Linux host checks through P0-10 passed, including
+On 22 December 2026, the Linux host checks through P0-11 passed, including
 the focused controller and CSI envtest cases. The new hardware scenarios
 remain open. The older lab runs below and in the [test history](/testing/#historical-lab-results)
 predate the remediation work.

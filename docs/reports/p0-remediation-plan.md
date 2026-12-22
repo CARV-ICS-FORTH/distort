@@ -1,8 +1,8 @@
 # DISTORT P0 storage safety remediation plan
 
-**Status on 22 December 2026.** P0-01 through P0-09 are committed on the local `dev` branch. P0-10 has local coverage in the working tree based on `46547fa`. No package has full hardware sign-off. The production decision remains **no-go**.
+**Status on 22 December 2026.** P0-01 through P0-11 are committed on the local `dev` branch and have passed the host checks. No package has full hardware sign-off. The production decision remains **no-go**.
 
-**Next work is [P0-11](#p0-11-recovery-acceptance).** Start with simulated provider failure and a metadata restoration runbook. F25 and F36 remain guarded hardware checks. The [Linux validation handoff](linux-validation-handoff-p0-01-to-03.md) records the local evidence and the separate lab work for P0-01 through P0-10.
+**Next steps** — Review the [recovery runbook](../content/recovery.md) with the storage and control-plane owners. Follow the [Linux validation handoff](linux-validation-handoff-p0-01-to-03.md) for the outstanding guarded lab checks across all eleven packages. Keep hardware gates open until the evidence is recorded.
 
 **Baseline** — [Audit of 16 December 2026](audit-2026-12-16.md), revision `51402d96df4003ae0496e0d496b2f4ba867dcdfb`, version 0.5.0. The findings identify source-level gaps and risks. Reproduce the relevant behavior before claiming a runtime failure.
 
@@ -41,8 +41,8 @@ The package sections below retain the original requirements and acceptance scena
 | P0-07 | `1b2fc7c` | [F33](../content/local-testing.md#p0-07-cold-spdk-cleanup-checks) covers same-boot controller recovery, conflicting inventories, repeat deletion and capacity retention. | Delete the last volume with a stopped target, repeat after agent restart, independently reload the store, verify a sibling and rerun F5 and F17. |
 | P0-08 | `02749b6` | [F34 and F37](../content/local-testing.md#p0-08-backend-and-capacity-checks) cover independent manager clients, backend conflicts, lost writes, claim changes, legacy assignments and cleanup. | Repeat with overlapping manager processes, delayed provider setup, real driver transitions and verified teardown. |
 | P0-09 | `46547fa` | [F35](../content/local-testing.md#p0-09-staging-mount-checks) covers missing and replaced mounts, overlapping RPCs, cancellation and retries. A private Linux namespace exercised real writable and read-only binds on tmpfs. | Check kubelet propagation, host and Pod mount tables, the sentinel and remounts across a CSI restart on both backends. |
-| P0-10 | Working tree | [F36](../content/local-testing.md#p0-10-single-writer-takeover) exercises CSI and finalizer ordering with envtest, agent restart, configfs retirement and simulated SPDK controllers and queues. | Run guarded F25 and F36 separately. Prove I/O rejection, failed reconnect, preserved records and cleanup on each backend. |
-| P0-11 | Planned | F44 and F50 are next. | Verify recovery under provider or metadata loss. |
+| P0-10 | `9c99302` | [F36](../content/local-testing.md#p0-10-single-writer-takeover) exercises CSI and finalizer ordering with envtest, agent restart, configfs retirement and simulated SPDK controllers and queues. | Run guarded F25 and F36 separately. Prove I/O rejection, failed reconnect, preserved records and cleanup on each backend. |
+| P0-11 | First commit after `9c99302` | [F44 and F50](../content/local-testing.md#p0-11-recovery-checks) cover provider outages, simulated I/O, interrupted detach, frozen inventories and envtest UID replacement. | Review the runbook, interrupt each backend during real I/O and rehearse isolated restore and rollback. |
 
 The P0-04 release-container probe stopped with an illegal instruction before live RPC capture. Use a candidate image built from the reviewed checkout and verify CPU compatibility before running the lab suite. Host checks can proceed independently.
 
@@ -286,7 +286,7 @@ Use envtest barriers around reads and writes, including injected conflicts again
 
 **Location** — [Controller attachment](../../internal/csi/controller_attachment.go), [agent access reconciliation](../../internal/agent/partition_manager.go), [SPDK ACLs](../../internal/agent/plugins/backend_spdk.go), [kernel ACLs](../../internal/agent/plugins/backend_kernel.go), [guarded F25 and F36](../../test/e2e/regression_e2e_test.go), [ordered takeover probe](../../test/e2e/takeover_test.go).
 
-**Local result.** The original implementation granted access through unrestricted kernel policy and called SPDK add-host while an old controller or queue remained. The new F36 tests reject both transitions. A simulated lost response and surviving session keep the old finalizer. A separate two-client API test verifies that the waiting CSI request cannot replace the old UID until release. The compiled lab probe uses an additional test finalizer to prevent B from acquiring access before independent observations complete. The [handoff](linux-validation-handoff-p0-01-to-03.md#p0-10-working-tree) distinguishes this experiment from operator fencing.
+**Local result.** The original implementation granted access through unrestricted kernel policy and called SPDK add-host while an old controller or queue remained. The new F36 tests reject both transitions. A simulated lost response and surviving session keep the old finalizer. A separate two-client API test verifies that the waiting CSI request cannot replace the old UID until release. The compiled lab probe uses an additional test finalizer to prevent B from acquiring access before independent observations complete. The [handoff](linux-validation-handoff-p0-01-to-03.md#p0-10-at-9c99302) distinguishes this experiment from operator fencing.
 
 **Required behavior.** The current owner retains exclusive write access until verified revocation. A replacement must remain blocked whenever fencing is uncertain. Preserve the documented requirement for an administrator to fence the old node before approving forced takeover. A lost heartbeat or unreachable API is insufficient.
 
@@ -314,7 +314,11 @@ Instrument the provider and both consumers on a common ordered timeline. Use bar
 
 ## P0-11 Recovery acceptance
 
-This work validates the combined fixes against failures spanning more than one component. It also covers P0 audit scenarios for which the project has no complete recovery procedure.
+**Location** — [Provider checks](../../internal/rdmahealth/readiness.go), [CSI outage tests](../../internal/csi/provider_test.go), [agent recovery tests](../../internal/agent/recovery_test.go), [offline command](../../cmd/distort-recovery/main.go), [inventory comparison](../../internal/recovery/review.go), [envtest restore scenario](../../internal/controller/nvmepartition_controller_test.go) and [local results](linux-validation-handoff-p0-01-to-03.md#p0-11-recovery).
+
+**Local implementation** — CSI verifies provider health and export readiness before returning a volume or publishing access. The agent withdraws stale verification on observation failure. Two simulated volumes per backend exercise recovery and interrupted detach. The [offline checker](../content/recovery.md#offline-inventory-check) compares frozen inventories without changing storage or Kubernetes. A clean comparison still requires manual review.
+
+**Open evidence** — The [guarded experiments](../content/local-testing.md#guarded-recovery-experiments) require the isolated lab. Host tests cannot prove write durability, actual session fencing or control-plane restoration.
 
 ### F44 — Provider failure during verified I/O
 

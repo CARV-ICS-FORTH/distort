@@ -1,0 +1,235 @@
+{
+  "Complete": true,
+  "Devices": [
+    {
+      "metadata": {
+        "name": "disk",
+        "uid": "disk-uid",
+        "generation": 1,
+        "resourceVersion": "31"
+      },
+      "spec": {
+        "nodeName": "provider",
+        "pciAddress": "0000:01:00.0",
+        "serialNumber": "SN-test",
+        "totalCapacity": "1Gi"
+      },
+      "status": {
+        "state": "Claimed",
+        "claimRef": {
+          "name": "claim",
+          "namespace": "default",
+          "uid": "claim-uid"
+        },
+        "freeCapacity": "960Mi",
+        "activeBackend": "kernel",
+        "reservations": [
+          {
+            "partitionUID": "fixture-uid",
+            "backend": "kernel",
+            "bytes": 67108864,
+            "identity": "a5f0f4743f872b126eba3deb4f31fb3ee670fd6a6b139ba0e69e00d21c957848"
+          }
+        ]
+      }
+    }
+  ],
+  "Claims": [
+    {
+      "metadata": {
+        "name": "claim",
+        "uid": "claim-uid",
+        "generation": 1,
+        "resourceVersion": "31",
+        "namespace": "default",
+        "finalizers": [
+          "storage.distort.io/claim-cleanup"
+        ]
+      },
+      "spec": {
+        "serialNumber": "SN-test"
+      },
+      "status": {
+        "active": true,
+        "matchedDevice": "disk",
+        "nodeName": "provider"
+      }
+    }
+  ],
+  "Partitions": [
+    {
+      "metadata": {
+        "name": "fixture",
+        "uid": "fixture-uid",
+        "generation": 1,
+        "resourceVersion": "31",
+        "namespace": "default",
+        "annotations": {
+          "storage.distort.io/granted-attachment-uid": "nvme-attach-fixture-uid-uid"
+        },
+        "finalizers": [
+          "storage.distort.io/partition-cleanup"
+        ]
+      },
+      "spec": {
+        "size": "64Mi",
+        "targetBackend": "kernel",
+        "volumeManager": "partition",
+        "nodeName": "provider",
+        "parentDeviceSerialNumber": "SN-test",
+        "claimRef": {
+          "name": "claim",
+          "namespace": "default",
+          "uid": "claim-uid"
+        },
+        "filesystem": "ext4",
+        "requestFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": {
+        "conditions": [
+          {
+            "type": "PlacementAuthorized",
+            "status": "True",
+            "observedGeneration": 1,
+            "reason": "Verified",
+            "message": "Test only",
+            "lastTransitionTime": "2026-12-22T00:00:00Z"
+          },
+          {
+            "type": "ProvisioningReady",
+            "status": "True",
+            "observedGeneration": 1,
+            "reason": "Verified",
+            "message": "Test only",
+            "lastTransitionTime": "2026-12-22T00:00:00Z"
+          },
+          {
+            "type": "ClaimAuthorized",
+            "status": "True",
+            "observedGeneration": 1,
+            "reason": "Verified",
+            "message": "Test only",
+            "lastTransitionTime": "2026-12-22T00:00:00Z"
+          }
+        ],
+        "state": "Exported",
+        "allocationPhase": "Publishing",
+        "backendVolumeID": "/dev/nvme0n1p1",
+        "allocatedCapacity": "64Mi",
+        "externalID": "vol-06e0ce2a656cd667d6d2475a1956d732",
+        "volumeID": "distort-v1.ZGVmYXVsdA.Zml4dHVyZQ.Zml4dHVyZS11aWQ",
+        "nqn": "nqn.2026-02.io.distort:volume-vol-06e0ce2a656cd667d6d2475a1956d732",
+        "portalIP": "192.0.2.10",
+        "portalPort": 4420,
+        "kernelDiskUUID": "disk-guid",
+        "kernelPartitionUUID": "partition-guid",
+        "kernelStartBytes": 1048576,
+        "kernelEndBytes": 68157439,
+        "placementFingerprint": "71cd3c4398bfe95123c2ab27482bf760968010f7d5664fab2b3a05988ecc73a1",
+        "initializationRequired": true,
+        "initializationDurationMillis": 350
+      }
+    }
+  ],
+  "PVs": [
+    {
+      "metadata": {
+        "name": "pv",
+        "uid": "pv-uid",
+        "generation": 1,
+        "resourceVersion": "31"
+      },
+      "spec": {
+        "capacity": {
+          "storage": "64Mi"
+        },
+        "claimRef": {
+          "namespace": "default",
+          "name": "pvc",
+          "uid": "pvc-uid"
+        },
+        "csi": {
+          "driver": "storage.distort.io",
+          "volumeHandle": "distort-v1.ZGVmYXVsdA.Zml4dHVyZQ.Zml4dHVyZS11aWQ",
+          "volumeAttributes": {
+            "nqn": "nqn.2026-02.io.distort:volume-vol-06e0ce2a656cd667d6d2475a1956d732",
+            "portalIP": "192.0.2.10",
+            "portalPort": "4420",
+            "fsType": "ext4"
+          }
+        }
+      },
+      "status": {
+        "phase": "Bound"
+      }
+    }
+  ],
+  "Attachments": [
+    {
+      "metadata": {
+        "name": "nvme-attach-fixture-uid",
+        "uid": "nvme-attach-fixture-uid-uid",
+        "generation": 1,
+        "resourceVersion": "31",
+        "namespace": "default",
+        "annotations": {
+          "storage.distort.io/partition-request-fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "ownerReferences": [
+          {
+            "apiVersion": "storage.distort.io/v1alpha1",
+            "kind": "NVMePartition",
+            "name": "fixture",
+            "uid": "fixture-uid",
+            "controller": true
+          }
+        ],
+        "finalizers": [
+          "storage.distort.io/attachment-fencing"
+        ]
+      },
+      "spec": {
+        "volumeRef": {
+          "name": "fixture",
+          "uid": "fixture-uid"
+        },
+        "nodeID": "consumer",
+        "hostNQN": "nqn.2026-01.io.distort:host-6bfbd709d5fdc0618ab5ea71913d5524",
+        "attachmentID": "owner-a"
+      },
+      "status": {
+        "observedAttachmentID": "owner-a",
+        "conditions": [
+          {
+            "type": "AccessReady",
+            "status": "True",
+            "observedGeneration": 1,
+            "reason": "Verified",
+            "message": "Test only",
+            "lastTransitionTime": "2026-12-22T00:00:00Z"
+          }
+        ]
+      }
+    }
+  ],
+  "Media": [
+    {
+      "Node": "provider",
+      "Serial": "SN-test",
+      "PCIAddress": "0000:01:00.0",
+      "FilesystemUUID": "fs-guid",
+      "SHA256": "da4769119aa609d7631dc3331f1ff2ac9c59e1f0a6e282a44c8964523b271e69",
+      "Allocation": {
+        "DiskUUID": "disk-guid",
+        "PartitionUUID": "partition-guid",
+        "VolumeName": "vol-06e0ce2a656cd667d6d2475a1956d732",
+        "StartBytes": 1048576,
+        "EndBytes": 68157439,
+        "BackendVolumeID": "/dev/nvme0n1p1",
+        "CapacityBytes": 67108864
+      }
+    }
+  ],
+  "StoreUUIDs": [],
+  "Unknown": []
+}

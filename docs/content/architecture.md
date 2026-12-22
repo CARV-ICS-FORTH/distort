@@ -139,6 +139,12 @@ Device authorization and volume identity are persisted in Kubernetes rather than
 
 Consumer-side ownership is also explicit. The chart declares `attachRequired: true`, the CSI controller implements `ControllerPublishVolume` and `ControllerUnpublishVolume`, and a durable `NVMeVolumeAttachment` authorizes exactly one node and host NQN at a time. The agent reserves the requested attachment UID on the partition before granting access. CSI deletes carry UID and resource-version preconditions to protect replacement objects. A competing node is rejected. Forced takeover requires an administrator to fence the old node and annotate the current attachment.
 
+CSI checks current provider and inventory health before acknowledging
+creation or publication. A failed check blocks new access while the
+original allocation remains reserved. Existing sessions require independent
+fencing. Follow the [recovery runbook](/recovery/) before restarting
+controllers against restored metadata.
+
 The provider retains the old attachment finalizer until it verifies revocation.
 SPDK checks the host list, controllers and queue pairs. The kernel backend
 disables the namespace and retires the old subsystem. Both verify the

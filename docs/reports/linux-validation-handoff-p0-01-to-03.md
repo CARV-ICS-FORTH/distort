@@ -1,14 +1,35 @@
-# Linux validation handoff for P0-01 through P0-10
+# Linux validation handoff for P0-01 through P0-11
 
-**22 December 2026.** The local `dev` branch contains P0-01 through P0-09. P0-10 is in the working tree. Checking out `46547fa` alone omits the takeover changes. See the [implementation and evidence table](p0-remediation-plan.md#implementation-and-evidence) for the commit sequence and remaining gates.
+**22 December 2026.** The local `dev` branch contains P0-01 through P0-11. The recovery changes follow `9c99302`. See the [implementation and evidence table](p0-remediation-plan.md#implementation-and-evidence) for the commit sequence and remaining gates.
 
-- **Next development task** is [P0-11](p0-remediation-plan.md#p0-11-recovery-acceptance). Start F44 with simulated storage. Design the F50 restoration runbook before any live experiment.
-- **Host-only validation** starts at [section 2](#2-run-native-checks-on-amd64-linux). It requires no cluster. The focused race run passed, including the F30/F31 API subtest. The P0-08 race run passed all 13 selected controller specs.
-- **Hardware sign-off** remains open for all ten packages. Sections 3–5 require the guarded disposable lab. Use a clean candidate containing P0-10 and record the actual commit and image ID. Check the target CPU compatibility issue under P0-04 first.
+- **Next step** is operator review of the [F50 recovery runbook](../content/recovery.md) before live experiments. Rehearse both [P0-11 scenarios](p0-remediation-plan.md#p0-11-recovery-acceptance) after the earlier hardware checks.
+- **Host-only validation** starts at [section 2](#2-run-native-checks-on-amd64-linux). The focused race run and 19 selected controller specs passed without a cluster.
+- **Hardware sign-off** remains open for all eleven packages. Sections 3–5 require the guarded disposable lab. Use a clean candidate containing P0-11 and record the actual commit and image ID. Check the target CPU compatibility issue under P0-04 first.
 
 ## Local validation record
 
-### P0-10 working tree
+### P0-11 recovery
+
+Before the fix, the CSI fixture returned success for create retries and
+same-node publish during simulated provider failures. A force-approved
+takeover could change the owner in the immediately acknowledging fixture.
+The updated tests reject these requests when the provider is absent,
+stale, unhealthy, unverified or at a different address. The CSI controller
+needs the chart's new `get` permission for `rdmastoragenodes`.
+
+F44 used two simulated volumes per backend. After restarts, target loss,
+link failure, missing inventory and a changed portal, the agent tests
+verified six synced records per backend against independent digests.
+Interrupted detach held the finalizer and both capacity reservations.
+Temporary files and fake targets cannot establish NVMe durability.
+
+F50 compared independent synthetic inventories and exercised scheduler
+placement and same-name UID replacement in envtest. The offline checker
+returned 0 for review, 1 for a changed checksum and 2 for an unknown JSON
+field. No actual backup, device recovery or controller restart on restored
+media has been tested. See the [host and lab procedures](../content/local-testing.md#p0-11-recovery-checks).
+
+### P0-10 at `9c99302`
 
 The baseline F36 kernel test failed with `granted through unrestricted access`.
 The simulated SPDK trace included `nvmf_subsystem_add_host` for B while an old
@@ -226,10 +247,14 @@ git status --short > "$RUN_DIR/checkout.txt"
 run_logged host make test-ci
 KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)"
 export KUBEBUILDER_ASSETS
-run_logged focused go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|34|35|36|37|42)' ./internal/agent/... ./internal/controller ./internal/csi
-run_logged api go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F26 || F27 || F29 || F32 || F33 || F34 || F37'
+run_logged focused go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|34|35|36|37|42|44|50)' ./internal/agent/... ./internal/controller ./internal/csi ./internal/recovery ./cmd/distort-recovery
+run_logged api go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F26 || F27 || F29 || F32 || F33 || F34 || F37 || F50'
 grep -F -- '--- PASS: TestF30F31ConditionalDelete/envtest ' "$RUN_DIR/focused.log"
 grep -F -- '--- PASS: TestF36TakeoverBarrier ' "$RUN_DIR/focused.log"
+grep -F -- '--- PASS: TestF44RecoverAcknowledgedWrites/' "$RUN_DIR/focused.log"
+grep -F -- '--- PASS: TestF44ProviderOutage ' "$RUN_DIR/focused.log"
+grep -F -- '--- PASS: TestF50Quarantine ' "$RUN_DIR/focused.log"
+grep -F 'F50 quarantined' "$RUN_DIR/api.log"
 grep -E 'Ran [1-9][0-9]* of [0-9]+ Specs' "$RUN_DIR/api.log"
 git diff --check
 ```
@@ -341,6 +366,12 @@ for kernel. Save the numbered observer trace, API events, provider state,
 old I/O and reconnect errors, attachment UIDs, media and filesystem IDs,
 checksums and final inventory. Stop if the observer barrier remains.
 Preserve diagnostics before resetting the disposable fixture.
+
+**F. P0-11 recovery.** Follow the [guarded recovery experiments](../content/local-testing.md#guarded-recovery-experiments)
+on independent fixtures. Preserve sync receipts outside the failure domain,
+measure downtime and capture blocked operations. Keep restored metadata
+isolated from the original media. Require operator review of the frozen
+inventory comparison before restart. Record the rollback rehearsal too.
 
 ## 5. Separate fault runs and sign-off
 

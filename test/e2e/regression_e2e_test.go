@@ -622,6 +622,8 @@ var _ = Describe("Review finding API and authorization regressions", func() {
 			{account: "distort-manager", verb: "update", resource: "nvmepartitions.storage.distort.io", want: "yes"},
 			{account: "distort-agent", verb: "update", resource: "nvmepartitions.storage.distort.io/status", want: "yes"},
 			{account: "distort-csi-controller", verb: "create", resource: "nvmepartitions.storage.distort.io", want: "yes"},
+			{account: "distort-csi-controller", verb: "get", resource: "rdmastoragenodes.storage.distort.io", want: "yes"},
+			{account: "distort-csi-controller", verb: "update", resource: "rdmastoragenodes.storage.distort.io", want: "no"},
 			{account: "distort-manager", verb: "create", resource: "persistentvolumes", want: "no"},
 			{account: "distort-agent", verb: "create", resource: "persistentvolumeclaims", want: "no"},
 			{account: "distort-csi-controller", verb: "update", resource: "nvmedevices.storage.distort.io", want: "no"},

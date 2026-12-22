@@ -54,6 +54,7 @@ detailed documentation:
 - [Project internals](docs/content/internals.md)
 - [Installation and usage](docs/content/using.md)
 - [Contributing](docs/content/contributing.md)
+- [Recovery runbook and offline inventory check](docs/content/recovery.md)
 - [Testing strategy](docs/content/testing.md)
 - [Local Vagrant testbed](docs/content/local-testing.md)
 - [Review findings and production-readiness backlog](docs/content/review-findings.md)

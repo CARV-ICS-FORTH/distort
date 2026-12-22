@@ -18,6 +18,7 @@ import (
 
 	storagev1alpha1 "distort/api/v1alpha1"
 	attachmentidentity "distort/internal/attachment"
+	"distort/internal/rdmahealth"
 	"distort/internal/volumeidentity"
 )
 
@@ -36,6 +37,11 @@ func (cs *ControllerServer) ControllerPublishVolume(ctx context.Context, req *cs
 		return nil, status.Errorf(codes.FailedPrecondition, "Volume %s is not exported", req.GetVolumeId())
 	}
 
+	for key, expected := range volumeContextForPartition(partition) {
+		if got, supplied := req.GetVolumeContext()[key]; supplied && got != expected {
+			return nil, status.Errorf(codes.FailedPrecondition, "Published %s no longer matches the volume context", key)
+		}
+	}
 	key := types.NamespacedName{Namespace: partition.Namespace, Name: attachmentidentity.Name(partition.UID)}
 	var revoked bool
 	for {
@@ -237,7 +243,7 @@ func (cs *ControllerServer) checkPublishPartition(ctx context.Context, expected 
 			return status.Error(codes.Aborted, "Partition grant does not match the attachment owner")
 		}
 	}
-	return nil
+	return cs.checkProvider(ctx, &current)
 }
 
 func (cs *ControllerServer) partitionForVolumeHandle(ctx context.Context, volumeID string) (*storagev1alpha1.NVMePartition, error) {
@@ -333,4 +339,30 @@ func (cs *ControllerServer) pollAttachment(ctx context.Context, key types.Namesp
 		case <-ticker.C:
 		}
 	}
+}
+
+// Exported and AccessReady can outlive a stopped provider. Never use a stale
+// report to create a new owner or to return a previously successful grant.
+// Detach remains available so the existing finalizer can drain safely.
+func (cs *ControllerServer) checkProvider(ctx context.Context, p *storagev1alpha1.NVMePartition) error {
+	if p.Spec.NodeName == "" || p.Status.PortalPort <= 0 || p.Status.PortalPort > 65535 {
+		return status.Error(codes.Unavailable, "Missing provider or portal")
+	}
+	for _, kind := range []string{"ProvisioningReady", "ClaimAuthorized"} {
+		condition := meta.FindStatusCondition(p.Status.Conditions, kind)
+		if condition == nil || condition.Status != metav1.ConditionTrue || condition.ObservedGeneration != p.Generation {
+			return status.Errorf(codes.Unavailable, "Provider has no current %s verification", kind)
+		}
+	}
+	var node storagev1alpha1.RDMAStorageNode
+	if err := cs.k8sClient.Get(ctx, client.ObjectKey{Name: p.Spec.NodeName}, &node); err != nil {
+		return status.Errorf(codes.Unavailable, "Cannot verify provider %s: %v", p.Spec.NodeName, err)
+	}
+	if err := rdmahealth.ValidateProvider(&node, p.Spec.NodeName, time.Now()); err != nil {
+		return status.Error(codes.Unavailable, err.Error())
+	}
+	if node.Spec.RDMAIP != p.Status.PortalIP {
+		return status.Error(codes.Unavailable, "Provider portal changed")
+	}
+	return nil
 }

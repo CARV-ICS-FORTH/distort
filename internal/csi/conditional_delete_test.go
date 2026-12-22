@@ -54,7 +54,7 @@ func TestF30F31ConditionalDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Run("fake", func(t *testing.T) {
-		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&storage.NVMePartition{}, &storage.NVMeVolumeAttachment{}).Build()
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&storage.NVMePartition{}, &storage.NVMeVolumeAttachment{}, &storage.NVMeDeviceClaim{}, &storage.RDMAStorageNode{}).Build()
 		checkConditionalDelete(t, c, c, true)
 	})
 	t.Run("envtest", func(t *testing.T) {
@@ -93,6 +93,7 @@ func attachmentClients(t *testing.T) (client.Client, client.Client) {
 }
 
 func checkConditionalDelete(t *testing.T, reader, writer client.Client, simulated bool) {
+	providerSpec := seedProvider(t, writer, simulated)
 	const legacyDelete = "legacy"
 	const grantFirst = "grant-first"
 	for _, scenario := range []string{"partition", legacyDelete, "unpublish", "empty-node", "force", "withdraw", grantFirst, "delete-first", "during-wait"} {
@@ -110,9 +111,11 @@ func checkConditionalDelete(t *testing.T, reader, writer client.Client, simulate
 				}
 				must(writer.Create(ctx, obj))
 			}
-			part := &storage.NVMePartition{ObjectMeta: metav1.ObjectMeta{Name: "test-" + scenario, Namespace: "default"}, Spec: storage.NVMePartitionSpec{Size: resource.MustParse("64Mi")}}
+			part := &storage.NVMePartition{ObjectMeta: metav1.ObjectMeta{Name: "test-" + scenario, Namespace: "default"}, Spec: providerSpec}
 			create(part)
+			part.Status.PortalIP, part.Status.PortalPort = testPortalIP, 4420
 			part.Status.State = storage.NVMePartitionStateExported
+			part.Status.Conditions = verifiedExport(part.Generation)
 			if scenario == legacyDelete {
 				part.Status.ExternalID = part.Name
 			}
@@ -369,11 +372,13 @@ func TestF36TakeoverBarrier(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	p := &storage.NVMePartition{ObjectMeta: metav1.ObjectMeta{Name: "f36", Namespace: "default"}, Spec: storage.NVMePartitionSpec{Size: resource.MustParse("64Mi")}}
+	p := &storage.NVMePartition{ObjectMeta: metav1.ObjectMeta{Name: "f36", Namespace: "default"}, Spec: seedProvider(t, writer, false)}
 	must(writer.Create(ctx, p))
 	id, err := volumeidentity.New(p.Namespace, p.Name, p.UID)
 	must(err)
 	p.Status.State = storage.NVMePartitionStateExported
+	p.Status.Conditions = verifiedExport(p.Generation)
+	p.Status.PortalIP, p.Status.PortalPort = testPortalIP, 4420
 	p.Status.VolumeID = id.VolumeHandle
 	must(writer.Status().Update(ctx, p))
 	key := client.ObjectKey{Namespace: p.Namespace, Name: attachment.Name(p.UID)}
@@ -456,4 +461,31 @@ func TestF36TakeoverBarrier(t *testing.T) {
 	p.Status.NQN = "foreign"
 	must(writer.Status().Update(ctx, p))
 	requireCode(t, cs.waitForAttachmentReady(ctx, key, b, original), codes.Aborted)
+}
+
+func seedProvider(t *testing.T, c client.Client, simulated bool) storage.NVMePartitionSpec {
+	t.Helper()
+	ctx := t.Context()
+	node := readyProvider()
+	claim := &storage.NVMeDeviceClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default"}, Spec: storage.NVMeDeviceClaimSpec{SerialNumber: "serial"}}
+	for _, obj := range []client.Object{node, claim} {
+		if simulated {
+			obj.SetUID(uuid.NewUUID())
+		}
+		if err := c.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	node.Status = readyProvider().Status
+	for i := range node.Status.Conditions {
+		node.Status.Conditions[i].ObservedGeneration = node.Generation
+	}
+	claim.Status.Active = true
+	for _, obj := range []client.Object{node, claim} {
+		if err := c.Status().Update(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return storage.NVMePartitionSpec{Size: resource.MustParse("64Mi"), NodeName: node.Name, ParentDeviceSerialNumber: claim.Spec.SerialNumber,
+		ClaimRef: &storage.NVMeDeviceClaimReference{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID}}
 }

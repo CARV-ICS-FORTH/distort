@@ -532,6 +532,9 @@ func (cs *ControllerServer) waitForPartitionReady(ctx context.Context, expected 
 		}
 		switch current.Status.State {
 		case storagev1alpha1.NVMePartitionStateExported:
+			if err := cs.checkProvider(ctx, &current); err != nil {
+				return err
+			}
 			// Return this verified snapshot. Another GET could follow a reused name.
 			*expected = current
 			return nil

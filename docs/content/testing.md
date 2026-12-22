@@ -43,19 +43,19 @@ sidecars or Kubernetes garbage collection.
 
 ## P0 storage safety coverage
 
-The 22 December 2026 development checkout has host coverage through P0-10.
+The 22 December 2026 development checkout has host coverage through P0-11.
 The following commands reproduce the focused selection without a cluster.
 Run `make test` first to install the pinned envtest assets.
 
 ```bash
 KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.35 --bin-dir "$PWD/bin" -p path)"
 export KUBEBUILDER_ASSETS
-go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|34|35|36|37|42)' ./internal/agent/... ./internal/controller ./internal/csi
-go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F26 || F27 || F29 || F32 || F33 || F34 || F37'
+go test -count=1 -race -v -run '^TestF(26|27|28|29|30|31|32|33|34|35|36|37|42|44|50)' ./internal/agent/... ./internal/controller ./internal/csi ./internal/recovery ./cmd/distort-recovery
+go test -count=1 -v ./internal/controller -run '^TestControllers$' -ginkgo.v -ginkgo.label-filter='F26 || F27 || F29 || F32 || F33 || F34 || F37 || F50'
 ```
 
 Check for passes on `TestF30F31ConditionalDelete/envtest` and
-`TestF36TakeoverBarrier`. Both skip without the assets. The controller selection ran 18 specs on this checkout.
+`TestF36TakeoverBarrier`. Both skip without the assets. The controller selection ran 19 specs on this checkout.
 F26 and F27 share one spec. A skipped case or empty selection leaves its
 gate open.
 
@@ -71,6 +71,7 @@ gate open.
 | [P0-08 · F34, F37](/local-testing/#p0-08-backend-and-capacity-checks) | Concurrent backend and capacity decisions, lost replies, UID changes, migration and preflight checks | Manager processes during handoff, actual driver calls and verified cleanup |
 | [P0-09 · F35](/local-testing/#p0-09-staging-mount-checks) | Mount identity and rollback, cancellation, concurrent RPCs and a separate private tmpfs test | Kubelet propagation, host sentinel, Pod mounts and remount after CSI restart |
 | [P0-10 · F36](/local-testing/#p0-10-single-writer-takeover) | Two-client takeover barrier, restart, stale success, simulated SPDK session and kernel subsystem checks | Ordered F25 and F36 traces, rejected I/O and reconnect, verified data and final teardown |
+| [P0-11 · F44, F50](/local-testing/#p0-11-recovery-checks) | Simulated provider outages, synced records, interrupted detach, offline inventory checks and envtest replacement | Operator review, real fault injection on both backends, isolated metadata restore, data verification and rollback |
 
 ## Reproducing a known finding
 

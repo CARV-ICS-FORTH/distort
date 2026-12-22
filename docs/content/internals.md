@@ -496,6 +496,15 @@ both object versions around target changes. CSI verifies the partition
 allocation, reserved UID, attachment ID, finalizer and condition generation
 and rereads the attachment before returning success.
 
+Before create completion, publish, forced revocation for takeover and
+publish acknowledgement, CSI checks export readiness and reads the
+provider by name. Both node conditions must cover the current generation.
+An expired heartbeat or changed portal blocks success. The agent checks
+the provider before export and withdraws verification on observation
+failure. It preserves the allocation while retrying. An explicit detach
+uses the separate revocation path. Loss of readiness cannot fence an
+existing writer or detect every failure between observations.
+
 For SPDK the provider checks the [subsystem controller and queue inventories](https://spdk.io/doc/jsonrpc.html).
 An existing target must have a closed ACL and empty session inventories
 before a new grant. On retries each controller must belong to the requested
@@ -1118,6 +1127,10 @@ update Kubernetes status
 ```
 
 A robust implementation validates and repairs every component, not only the subsystem name.
+
+The [offline inventory check](/recovery/#offline-inventory-check) compares
+two frozen captures before controllers restart. It has no write path or
+automatic adoption mechanism.
 
 ### 11.3 Current recovery limitations
 

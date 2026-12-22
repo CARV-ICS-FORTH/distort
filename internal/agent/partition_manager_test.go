@@ -261,6 +261,9 @@ func newPartitionManagerClient(t *testing.T, objects ...client.Object) client.Cl
 		meta.SetStatusCondition(&rdmaNode.Status.Conditions, metav1.Condition{
 			Type: rdmahealth.ReadyCondition, Status: metav1.ConditionTrue, Reason: "TestReady", Message: "Test RDMA endpoint is ready",
 		})
+		meta.SetStatusCondition(&rdmaNode.Status.Conditions, metav1.Condition{
+			Type: storagev1alpha1.NVMeInventoryReadyCondition, Status: metav1.ConditionTrue, Reason: "TestReady", Message: "Inventory is ready",
+		})
 		objects = append(objects, rdmaNode)
 	}
 	return fake.NewClientBuilder().WithScheme(testScheme).

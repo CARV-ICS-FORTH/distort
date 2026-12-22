@@ -213,7 +213,7 @@ kubectl get nvmedeviceclaims
 
 ## Upgrading allocation recovery
 
-The following steps apply to development builds through P0-10. The
+The following steps apply to development builds through P0-11. The
 published 0.5.0 image predates the changes. Use a matching build, chart
 and CRDs when evaluating them in the disposable lab.
 
@@ -227,7 +227,8 @@ and CRDs when evaluating them in the disposable lab.
    `reservationIntent`. The device needs `reservations` and
    [`spdkBindingFingerprint`](#spdk-cleanup-after-a-restart).
 3. Apply the chart RBAC, including the CSI controller's permission to read
-   [device claims](#draining-a-device-claim). Stop old scheduler instances.
+   [device claims](#draining-a-device-claim) and get `rdmastoragenodes`
+   before the CSI controller upgrade. Stop old scheduler instances.
    Upgrade the manager first and verify the reservations below. Then upgrade
    provider agents and the CSI controller. Check [node compatibility](#verifying-csi-node-mounts)
    before rolling out the CSI node plugin. Use the matching target
@@ -257,6 +258,21 @@ agent can lock files on the shared host `/dev` mount. Verify that SPDK
 supports `nvmf_subsystem_get_controllers` and `nvmf_subsystem_get_qpairs`.
 Wait for the new agent to confirm the partition grant UID and attachment
 status before resuming publish requests. No new CRD fields are needed for P0-10.
+
+### Provider outage and recovery
+
+P0-11 requires current `ProvisioningReady=True` and `ClaimAuthorized=True`
+conditions and a matching `RDMAStorageNode` for CSI create completion
+and publish. Verify the
+recorded address, `Ready=True`, `NVMeInventoryReady=True` and a heartbeat
+within 45 seconds. `Unavailable` during an outage can mean the agent has
+withdrawn verification or CSI cannot read the provider. Check RBAC,
+conditions and target logs. Restore the original endpoint and media.
+Explicit detach can still drain through the fencing finalizer.
+
+`Exported` can remain recorded while verification is lost. No automatic
+failover is available. Fence consumers independently. Before restarting
+from restored metadata, follow the [recovery runbook](/recovery/).
 
 ### Verifying CSI node mounts
 

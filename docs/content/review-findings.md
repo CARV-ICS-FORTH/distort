@@ -46,8 +46,8 @@ hardware workflow.
 
 ## Storage safety work in development
 
-As of 22 December 2026, P0-01 through P0-09 are committed on the local
-development branch. P0-10 has passed local tests in the working tree.
+As of 22 December 2026, P0-01 through P0-11 are committed on the local
+development branch and have passed the host checks.
 The [coverage table](/testing/#p0-storage-safety-coverage) links the host
 regressions to the outstanding hardware checks for each package. None of
 these changes has full lab sign-off. The released 0.5 image predates them.
@@ -65,10 +65,10 @@ remain open.
 Review the [upgrade procedure](/using/#upgrading-allocation-recovery)
 before evaluating this code.
 
-| Remaining package | Evidence required |
+| Recovery and takeover | Evidence required |
 |---|---|
 | P0-10 · F25 and F36 | Prove that the previous writer loses I/O before the replacement gains access on both backends. |
-| P0-11 · F44 and F50 | Verify data and ownership through provider failure and Kubernetes metadata restoration. |
+| P0-11 · F44 and F50 | Rehearse the [recovery runbook](/recovery/) and verify acknowledged writes through provider failure and metadata restoration. |
 
 ## Open hardware validation
 

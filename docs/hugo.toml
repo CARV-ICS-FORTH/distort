@@ -25,6 +25,11 @@ disableKinds = ["taxonomy", "term"]
   weight = 25
 
 [[menu.main]]
+  name = "Recovery"
+  url = "/recovery/"
+  weight = 27
+
+[[menu.main]]
   name = "Internals"
   url = "/internals/"
   weight = 30

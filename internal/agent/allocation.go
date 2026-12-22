@@ -54,16 +54,7 @@ func sameAllocation(a, b storagev1alpha1.NVMePartitionStatus) bool {
 }
 
 func backendVolumeIdentity(s storagev1alpha1.NVMePartitionStatus) plugins.VolumeIdentity {
-	id := plugins.VolumeIdentity{
-		BackendVolumeID: s.BackendVolumeID, CapacityBytes: s.AllocatedCapacity.Value(),
-		BaseBdev: s.SPDKBaseBdev, VolumeStoreName: s.SPDKLvstoreName, VolumeStoreUUID: s.SPDKLvstoreUUID,
-		VolumeName: s.SPDKLvolName, VolumeUUID: s.SPDKLvolUUID,
-		DiskUUID: s.KernelDiskUUID, PartitionUUID: s.KernelPartitionUUID, StartBytes: s.KernelStartBytes, EndBytes: s.KernelEndBytes,
-	}
-	if id.DiskUUID != "" {
-		id.VolumeName = s.ExternalID
-	}
-	return id
+	return plugins.RecordedVolume(s)
 }
 
 func storeIdentity(s *storagev1alpha1.NVMePartitionStatus, id plugins.VolumeIdentity) {

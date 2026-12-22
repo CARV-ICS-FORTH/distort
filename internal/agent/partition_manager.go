@@ -318,13 +318,18 @@ func (p *PartitionManager) updatePartitionStatus(ctx context.Context, original *
 	return nil
 }
 
-func (p *PartitionManager) rdmaEndpoint(ctx context.Context) (string, error) {
+func (p *PartitionManager) rdmaEndpoint(ctx context.Context, part *storagev1alpha1.NVMePartition) (string, error) {
 	var node storagev1alpha1.RDMAStorageNode
 	if err := p.reader().Get(ctx, types.NamespacedName{Name: p.NodeName}, &node); err != nil {
 		return "", fmt.Errorf("resolve RDMAStorageNode %s: %w", p.NodeName, err)
 	}
-	if err := rdmahealth.Validate(&node, time.Now()); err != nil {
+	if err := rdmahealth.ValidateProvider(&node, p.NodeName, time.Now()); err != nil {
 		return "", err
+	}
+	// A retry after a storage or export error can re-enter provisioning.
+	// Keep the same endpoint even when the state is no longer Exported.
+	if previous := part.Status.PortalIP; previous != "" && node.Spec.RDMAIP != previous {
+		return "", fmt.Errorf("provider portal changed from %s to %s", previous, node.Spec.RDMAIP)
 	}
 	return node.Spec.RDMAIP, nil
 }
@@ -749,6 +754,25 @@ func (p *PartitionManager) ensurePartitionIdentityAndFinalizer(
 	return p.Patch(ctx, partition, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
+// Keep the allocation and its owner while withdrawing stale success. This is
+// an observation failure, not permission to replace storage or hand it off.
+func (p *PartitionManager) unverifiedExport(ctx context.Context, part *storagev1alpha1.NVMePartition, problem error) error {
+	err := p.updatePartitionStatus(ctx, part, func(s *storagev1alpha1.NVMePartitionStatus) {
+		meta.SetStatusCondition(&s.Conditions, metav1.Condition{
+			Type: partitionProvisioningCondition, Status: metav1.ConditionFalse, ObservedGeneration: part.Generation,
+			Reason: "ExportUnverified", Message: fmt.Sprintf("%v. Restore the original provider and allow verification to retry.", problem),
+		})
+	})
+	if err != nil {
+		return err
+	}
+	a, err := p.attachmentForPartition(ctx, part)
+	if err != nil || a == nil || !validAttachmentRef(part, a) || !a.DeletionTimestamp.IsZero() || a.Status.ObservedAttachmentID == "" {
+		return err
+	}
+	return p.setAttachmentCondition(ctx, a, metav1.ConditionFalse, "ExportUnverified", problem.Error())
+}
+
 func (p *PartitionManager) reconcileExportedPartition(
 	ctx context.Context,
 	partition *storagev1alpha1.NVMePartition,
@@ -757,9 +781,9 @@ func (p *PartitionManager) reconcileExportedPartition(
 	if partition.Status.State != storagev1alpha1.NVMePartitionStateExported {
 		return false, ctrl.Result{}, nil
 	}
-	portalIP, err := p.rdmaEndpoint(ctx)
+	portalIP, err := p.rdmaEndpoint(ctx, partition)
 	if err != nil {
-		return true, ctrl.Result{}, err
+		return true, ctrl.Result{RequeueAfter: partitionRetryInterval}, p.unverifiedExport(ctx, partition, err)
 	}
 	backend, err = p.exportBackend(ctx, backend, partition, portalIP, partition.Status.PortalPort)
 	if err != nil {
@@ -769,12 +793,8 @@ func (p *PartitionManager) reconcileExportedPartition(
 		err := checker.CheckExport(ctx, partition.Status.NQN, partition.Status.BackendVolumeID,
 			portalIP, partition.Status.PortalPort, partition.Spec.TargetOptions)
 		if err != nil && !errors.Is(err, plugins.ErrHostPolicy) {
-			if a, readErr := p.attachmentForPartition(ctx, partition); readErr != nil {
-				return true, ctrl.Result{}, readErr
-			} else if a != nil && validAttachmentRef(partition, a) && a.DeletionTimestamp.IsZero() && a.Status.ObservedAttachmentID != "" {
-				if failure := p.setAttachmentCondition(ctx, a, metav1.ConditionFalse, "ExportUnverified", err.Error()); failure != nil {
-					return true, ctrl.Result{}, failure
-				}
+			if failure := p.unverifiedExport(ctx, partition, err); failure != nil {
+				return true, ctrl.Result{}, failure
 			}
 			if plugins.IsExportObservationError(err) {
 				log.FromContext(ctx).Error(err, "Export health could not be observed; retrying without mutation", "nqn", partition.Status.NQN)
@@ -785,6 +805,9 @@ func (p *PartitionManager) reconcileExportedPartition(
 		}
 	}
 	if err := p.verifyExportedStorage(ctx, partition); err != nil {
+		if failure := p.unverifiedExport(ctx, partition, err); failure != nil {
+			return true, ctrl.Result{}, failure
+		}
 		result, failure := p.retryableProvisioningFailure(ctx, partition, "StorageUnverified", err)
 		return true, result, failure
 	}
@@ -792,7 +815,12 @@ func (p *PartitionManager) reconcileExportedPartition(
 		log.FromContext(ctx).Error(err, "Failed to reconcile exclusive NVMe host access", "nqn", partition.Status.NQN)
 		return true, ctrl.Result{}, err
 	}
-	return true, ctrl.Result{RequeueAfter: exportedHealthInterval}, nil
+	if condition := meta.FindStatusCondition(partition.Status.Conditions, partitionProvisioningCondition); condition == nil || condition.ObservedGeneration != partition.Generation || condition.Reason == "ExportUnverified" {
+		err = p.updatePartitionStatus(ctx, partition, func(s *storagev1alpha1.NVMePartitionStatus) {
+			meta.SetStatusCondition(&s.Conditions, metav1.Condition{Type: partitionProvisioningCondition, Status: metav1.ConditionTrue, ObservedGeneration: partition.Generation, Reason: "ExportVerified", Message: "Verified the original storage, target and access policy"})
+		})
+	}
+	return true, ctrl.Result{RequeueAfter: exportedHealthInterval}, err
 }
 
 func (p *PartitionManager) provisionPartition(
@@ -809,7 +837,7 @@ func (p *PartitionManager) provisionPartition(
 	if err != nil {
 		return p.rejectUnauthorizedProvisioning(ctx, partition, err)
 	}
-	if _, err := p.rdmaEndpoint(ctx); err != nil {
+	if _, err := p.rdmaEndpoint(ctx, partition); err != nil {
 		return p.retryableProvisioningFailure(ctx, partition, "RDMAEndpointUnavailable", err)
 	}
 	if device.Status.ActiveBackend != "" && device.Status.ActiveBackend != resolved.targetBackendName {
@@ -849,7 +877,7 @@ func (p *PartitionManager) provisionPartition(
 		return p.retryableProvisioningFailure(ctx, partition, "StorageUnverified", err)
 	}
 
-	portalIP, err := p.rdmaEndpoint(ctx)
+	portalIP, err := p.rdmaEndpoint(ctx, partition)
 	if err != nil {
 		return p.retryableProvisioningFailure(ctx, partition, "RDMAEndpointUnavailable", err)
 	}

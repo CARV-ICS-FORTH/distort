@@ -56,3 +56,21 @@ func Validate(node *storagev1alpha1.RDMAStorageNode, now time.Time) error {
 	}
 	return nil
 }
+
+// ValidateProvider requires both endpoint and inventory observations for the
+// current provider generation before exporting or acknowledging a volume.
+func ValidateProvider(node *storagev1alpha1.RDMAStorageNode, name string, now time.Time) error {
+	if err := Validate(node, now); err != nil {
+		return err
+	}
+	if !node.DeletionTimestamp.IsZero() || node.Name != name || node.Spec.NodeName != name {
+		return fmt.Errorf("provider %s identity changed", name)
+	}
+	for _, kind := range []string{ReadyCondition, storagev1alpha1.NVMeInventoryReadyCondition} {
+		c := meta.FindStatusCondition(node.Status.Conditions, kind)
+		if c == nil || c.Status != metav1.ConditionTrue || c.ObservedGeneration != node.Generation {
+			return fmt.Errorf("provider %s has no current %s observation", name, kind)
+		}
+	}
+	return nil
+}

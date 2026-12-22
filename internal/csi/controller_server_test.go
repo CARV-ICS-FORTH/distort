@@ -77,7 +77,12 @@ func (c *immediatelyExportingClient) Create(ctx context.Context, obj client.Obje
 	if err != nil {
 		return err
 	}
+	stored.Spec.NodeName = "provider"
+	if err := c.Update(ctx, &stored); err != nil {
+		return err
+	}
 	stored.Status.State = storagev1alpha1.NVMePartitionStateExported
+	stored.Status.Conditions = verifiedExport(stored.Generation)
 	stored.Status.ExternalID = identity.ExternalID
 	stored.Status.VolumeID = identity.VolumeHandle
 	stored.Status.BackendVolumeID = "lvs_test/" + identity.ExternalID
@@ -87,7 +92,7 @@ func (c *immediatelyExportingClient) Create(ctx context.Context, obj client.Obje
 	}
 	stored.Status.AllocatedCapacity = *resource.NewQuantity(allocatedBytes, resource.BinarySI)
 	stored.Status.NQN = volumeidentity.NQN(identity.ExternalID)
-	stored.Status.PortalIP = "192.0.2.10"
+	stored.Status.PortalIP = testPortalIP
 	stored.Status.PortalPort = 4420
 	return c.Client.Status().Update(ctx, &stored)
 }
@@ -117,7 +122,8 @@ func newControllerTestServer(t *testing.T) (*ControllerServer, client.Client) {
 	}
 	baseClient := fake.NewClientBuilder().
 		WithScheme(testScheme).
-		WithStatusSubresource(&storagev1alpha1.NVMePartition{}, &storagev1alpha1.NVMeVolumeAttachment{}).
+		WithObjects(readyProvider()).
+		WithStatusSubresource(&storagev1alpha1.NVMePartition{}, &storagev1alpha1.NVMeVolumeAttachment{}, &storagev1alpha1.RDMAStorageNode{}).
 		Build()
 	readyClient := &immediatelyExportingClient{Client: baseClient}
 	return &ControllerServer{

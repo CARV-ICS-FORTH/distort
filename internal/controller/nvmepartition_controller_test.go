@@ -36,8 +36,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	storagev1alpha1 "distort/api/v1alpha1"
+	"distort/internal/agent/plugins"
 	"distort/internal/placementauth"
 	"distort/internal/rdmahealth"
+	"distort/internal/recovery"
+	"distort/internal/volumeidentity"
+
+	corev1 "k8s.io/api/core/v1"
 )
 
 type conflictOnceClient struct {
@@ -605,6 +610,83 @@ var _ = Describe("NVMePartition placement", func() {
 	createDisk := func() {
 		createDeviceWithTotal(disk, "reserve-node", "reserve-serial", "1Gi", "1Gi", "", storagev1alpha1.NVMeDeviceStateClaimed)
 	}
+
+	It("quarantines stale restoration before reconciliation", Label("F50"), func() {
+		createDisk()
+		createPartition(requestName, "65Mi", "spdk")
+		_, err := reconcilePartition(requestName)
+		Expect(err).NotTo(HaveOccurred())
+		d := getDevice(disk)
+		p := getPart(requestName)
+		d.Status.ActiveBackend = p.Spec.TargetBackend
+		Expect(k8sClient.Status().Update(ctx, d)).To(Succeed())
+		var claim storagev1alpha1.NVMeDeviceClaim
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: d.Status.ClaimRef.Name}, &claim)).To(Succeed())
+		claim.Finalizers = []string{claimFinalizer}
+		Expect(k8sClient.Update(ctx, &claim)).To(Succeed())
+		p.Finalizers = []string{"storage.distort.io/partition-cleanup"}
+		Expect(k8sClient.Update(ctx, p)).To(Succeed())
+		id, err := volumeidentity.New(namespace, p.Name, p.UID)
+		Expect(err).NotTo(HaveOccurred())
+		p.Status.State = storagev1alpha1.NVMePartitionStateExported
+		p.Status.AllocationPhase = "Publishing"
+		p.Status.ExternalID, p.Status.VolumeID = id.ExternalID, id.VolumeHandle
+		p.Status.NQN = volumeidentity.NQN(id.ExternalID)
+		p.Status.PortalIP, p.Status.PortalPort = "192.0.2.10", 4420
+		p.Status.AllocatedCapacity = resource.MustParse("68Mi")
+		p.Status.SPDKBaseBdev, p.Status.SPDKLvstoreName, p.Status.SPDKLvstoreUUID = "diskn1", "lvs_diskn1", "store-f50"
+		p.Status.SPDKLvolName, p.Status.SPDKLvolUUID = id.ExternalID, "lvol-f50"
+		p.Status.BackendVolumeID = "lvs_diskn1/" + id.ExternalID
+		for _, kind := range []string{"ProvisioningReady", "ClaimAuthorized"} {
+			meta.SetStatusCondition(&p.Status.Conditions, metav1.Condition{
+				Type: kind, Status: metav1.ConditionTrue, ObservedGeneration: p.Generation,
+				Reason: "Verified", Message: "Test export",
+			})
+		}
+		Expect(k8sClient.Status().Update(ctx, p)).To(Succeed())
+		DeferCleanup(func() {
+			var current storagev1alpha1.NVMePartition
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(p), &current)
+			if apierrors.IsNotFound(err) {
+				return
+			}
+			Expect(err).NotTo(HaveOccurred())
+			if current.UID == p.UID {
+				current.Finalizers = nil
+				Expect(k8sClient.Update(ctx, &current)).To(Succeed())
+			}
+		})
+		media := plugins.VolumeIdentity{VolumeName: id.ExternalID, VolumeUUID: "lvol-f50", BackendVolumeID: "lvs_diskn1/" + id.ExternalID, BaseBdev: "diskn1", VolumeStoreName: "lvs_diskn1", VolumeStoreUUID: "store-f50", CapacityBytes: 68 << 20}
+		capture := func() *recovery.Snapshot {
+			return &recovery.Snapshot{Complete: true, Devices: []storagev1alpha1.NVMeDevice{*getDevice(disk)}, Claims: []storagev1alpha1.NVMeDeviceClaim{claim},
+				Partitions: []storagev1alpha1.NVMePartition{*getPart(requestName)}, Attachments: []storagev1alpha1.NVMeVolumeAttachment{}, PVs: []corev1.PersistentVolume{},
+				StoreUUIDs: []string{"store-f50"}, Unknown: []string{}, Media: []recovery.Medium{{Node: d.Spec.NodeName, PCIAddress: d.Spec.PCIAddress, Serial: d.Spec.SerialNumber,
+					Allocation: media, FilesystemUUID: "fs-f50", SHA256: strings.Repeat("ab", 32)}}}
+		}
+		backup := capture()
+		for range 2 {
+			Expect(recovery.Compare(backup, capture()).Problems).To(BeEmpty())
+		}
+		stale := capture()
+		stale.StoreUUIDs = []string{}
+		stale.Media = nil
+		report := recovery.Compare(backup, stale)
+		Expect(report.Decision).To(Equal("quarantine"))
+		Expect(report.Problems).To(ContainElement("missing store store-f50"))
+		// Delete just the simulated API fixture, then recreate the same name.
+		p.Finalizers = nil
+		Expect(k8sClient.Update(ctx, p)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, p)).To(Succeed())
+		createPartition(requestName, "65Mi", "spdk")
+		restored := capture()
+		Expect(restored.Partitions[0].UID).NotTo(Equal(p.UID))
+		report = recovery.Compare(backup, restored)
+		Expect(report.Decision).To(Equal("quarantine"))
+		Expect(report.Problems).To(ContainElement(ContainSubstring("orphan or invalid reservation")))
+		Expect(getDevice(disk).ResourceVersion).To(Equal(d.ResourceVersion))
+		Expect(getPart(requestName).ResourceVersion).To(Equal(restored.Partitions[0].ResourceVersion))
+		GinkgoWriter.Printf("F50 quarantined %s after replacement by %s: %v\n", p.UID, restored.Partitions[0].UID, report.Problems)
+	})
 
 	DescribeTable("recovers each interrupted placement write", Label("F37"), func(stop int) {
 		createDisk()

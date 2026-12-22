@@ -16,8 +16,8 @@ By offloading the control plane to a declarative Kubernetes Custom Resource Defi
 ## Storage safety priorities
 
 The [P0 remediation plan](docs/reports/p0-remediation-plan.md#implementation-and-evidence)
-tracks implementation and verification for each finding. P0-01 through P0-10
-have local test coverage. Hardware validation remains open for all ten.
+tracks implementation and verification for each finding. P0-01 through P0-11
+have local test coverage. Hardware validation remains open for all eleven.
 The [Linux handoff](docs/reports/linux-validation-handoff-p0-01-to-03.md)
 lists the checks that require the isolated lab.
 
@@ -25,8 +25,10 @@ P0-08 adds device reservations for competing managers (F34 and F37).
 P0-09 verifies the live staging mount before publishing to a Pod (F35).
 P0-10 checks attachment lifetimes and provider revocation before takeover.
 [SPDK and kernel takeover](docs/content/local-testing.md#p0-10-single-writer-takeover)
-still need live evidence. P0-11 is next and covers provider failure and
-metadata recovery.
+still need live evidence. P0-11 exercises simulated provider failures and
+adds an [offline inventory check](docs/content/recovery.md#offline-inventory-check).
+The [recovery experiments](docs/content/local-testing.md#guarded-recovery-experiments)
+still need operator review and isolated lab runs.
 
 ## Technical Features Roadmap
 

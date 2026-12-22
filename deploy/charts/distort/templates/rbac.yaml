@@ -125,7 +125,7 @@ rules:
   resources: ["nvmepartitions", "nvmevolumeattachments"]
   verbs: ["get", "list", "watch", "create", "delete"]
 - apiGroups: ["storage.distort.io"]
-  resources: ["nvmedeviceclaims"]
+  resources: ["nvmedeviceclaims", "rdmastoragenodes"]
   verbs: ["get"]
 - apiGroups: [""]
   resources: ["persistentvolumes"]
