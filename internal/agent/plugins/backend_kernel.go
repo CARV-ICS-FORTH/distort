@@ -6,18 +6,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"k8s.io/klog/v2"
 
-	"distort/internal/volumeidentity"
-
 	"distort/internal/rdmahealth"
 	"distort/internal/storageoptions"
+	"distort/internal/volumeidentity"
 )
 
 type KernelBackend struct {
+	// ListPortPeers supplies verified NQN to block path mappings for this node.
+	ListPortPeers  func(context.Context) (map[string]string, error)
 	id             VolumeIdentity
 	portalIP       string
 	portalPort     int
@@ -25,7 +25,7 @@ type KernelBackend struct {
 }
 
 func (k *KernelBackend) ForAllocation(id VolumeIdentity, ip string, port int, host string) *KernelBackend {
-	return &KernelBackend{id: id, portalIP: ip, portalPort: port, authorizedHost: host}
+	return &KernelBackend{ListPortPeers: k.ListPortPeers, id: id, portalIP: ip, portalPort: port, authorizedHost: host}
 }
 
 // Configfs removes the virtual attributes along with the group.
@@ -115,93 +115,8 @@ func ensureKernelSubsystemLink(linkPath, subsystemPath string) error {
 	if kernelLinkMatches(linkPath, subsystemPath) {
 		return nil
 	}
-	if info, err := os.Lstat(linkPath); err == nil {
-		if info.Mode()&os.ModeSymlink == 0 {
-			return fmt.Errorf("kernel target link %s exists but is not a symlink", linkPath)
-		}
-		if err := os.Remove(linkPath); err != nil {
-			return fmt.Errorf("remove incorrect kernel target link %s: %w", linkPath, err)
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("inspect kernel target link %s: %w", linkPath, err)
-	}
-	if err := os.MkdirAll(filepath.Dir(linkPath), 0755); err != nil {
-		return fmt.Errorf("create kernel target link directory: %w", err)
-	}
 	if err := os.Symlink(subsystemPath, linkPath); err != nil {
 		return fmt.Errorf("link subsystem to kernel target port: %w", err)
-	}
-	return nil
-}
-
-type kernelPortLink struct {
-	path   string
-	target string
-}
-
-func restoreKernelPortLinks(links []kernelPortLink) error {
-	for _, link := range links {
-		if err := os.Symlink(link.target, link.path); err != nil && !os.IsExist(err) {
-			return fmt.Errorf("restore kernel target link %s: %w", link.path, err)
-		}
-	}
-	return nil
-}
-
-func ensureKernelPort(portalIP string, portalPort int) (retErr error) {
-	addressFamily, err := kernelAddressFamily(portalIP)
-	if err != nil {
-		return err
-	}
-	portPath := filepath.Join(nvmetPath, "ports", kernelPortID)
-	linksPath := filepath.Join(portPath, "subsystems")
-	if err := os.MkdirAll(linksPath, 0755); err != nil {
-		return fmt.Errorf("create kernel target port: %w", err)
-	}
-	desired := map[string]string{
-		"addr_adrfam":  addressFamily,
-		"addr_trtype":  "rdma",
-		"addr_trsvcid": strconv.Itoa(portalPort),
-		"addr_traddr":  portalIP,
-	}
-	configured := true
-	for name, value := range desired {
-		if !configValueMatches(filepath.Join(portPath, name), value) {
-			configured = false
-			break
-		}
-	}
-	if configured {
-		return nil
-	}
-
-	entries, err := os.ReadDir(linksPath)
-	if err != nil {
-		return fmt.Errorf("list kernel target port links: %w", err)
-	}
-	links := make([]kernelPortLink, 0, len(entries))
-	for _, entry := range entries {
-		path := filepath.Join(linksPath, entry.Name())
-		target, err := os.Readlink(path)
-		if err != nil {
-			return fmt.Errorf("read kernel target port link %s: %w", path, err)
-		}
-		links = append(links, kernelPortLink{path: path, target: target})
-	}
-	for _, link := range links {
-		if err := os.Remove(link.path); err != nil {
-			return fmt.Errorf("disconnect kernel target port link %s: %w", link.path, err)
-		}
-	}
-	defer func() {
-		if err := restoreKernelPortLinks(links); retErr == nil && err != nil {
-			retErr = err
-		}
-	}()
-	for _, name := range []string{"addr_adrfam", "addr_trtype", "addr_trsvcid", "addr_traddr"} {
-		if err := os.WriteFile(filepath.Join(portPath, name), []byte(desired[name]), 0644); err != nil {
-			return fmt.Errorf("configure kernel target port %s: %w", name, err)
-		}
 	}
 	return nil
 }
@@ -223,7 +138,7 @@ func ensureKernelNamespace(subsystemPath, linkPath, blockPath string) error {
 	if exact {
 		return nil
 	}
-	if err := os.Remove(linkPath); err != nil && !os.IsNotExist(err) {
+	if err := unlinkKernelSubsystem(linkPath, subsystemPath); err != nil {
 		return fmt.Errorf("disconnect kernel target namespace before repair: %w", err)
 	}
 	for _, entry := range entries {
@@ -298,36 +213,31 @@ func (k *KernelBackend) checkExport(ctx context.Context, nqn, blockPath, portalI
 	if err := storageoptions.Validate(k.Name(), options); err != nil {
 		return err
 	}
-	addressFamily, err := kernelAddressFamily(portalIP)
+	port, err := targetPort(portalIP, portalPort)
 	if err != nil {
 		return err
 	}
+	if _, err := os.Lstat(port.path); os.IsNotExist(err) {
+		return fmt.Errorf("missing kernel port %s", port.path)
+	}
+	if err := port.verify(); err != nil {
+		return &ExportObservationError{Err: err}
+	}
 	subsystemPath := filepath.Join(nvmetPath, "subsystems", nqn)
 	namespacePath := filepath.Join(subsystemPath, "namespaces", "1")
-	portPath := filepath.Join(nvmetPath, "ports", kernelPortID)
-	requiredValues := map[string]string{
-		filepath.Join(subsystemPath, "attr_allow_any_host"): "0",
-		filepath.Join(portPath, "addr_adrfam"):              addressFamily,
-		filepath.Join(portPath, "addr_trtype"):              "rdma",
-		filepath.Join(portPath, "addr_trsvcid"):             strconv.Itoa(portalPort),
-		filepath.Join(portPath, "addr_traddr"):              portalIP,
-	}
-	for path, expected := range requiredValues {
-		actual, err := configValue(path)
-		if err != nil {
-			return fmt.Errorf("read kernel export state %s: %w", path, err)
-		}
-		if actual != expected {
-			return fmt.Errorf("kernel export state %s is %q, want %q", path, actual, expected)
-		}
+	if !configValueMatches(filepath.Join(subsystemPath, "attr_allow_any_host"), "0") {
+		return fmt.Errorf("unverified host policy for kernel subsystem %s", nqn)
 	}
 	namespaces, err := os.ReadDir(filepath.Join(subsystemPath, "namespaces"))
 	if err != nil {
 		return fmt.Errorf("list kernel export namespaces: %w", err)
 	}
-	linkPath := filepath.Join(portPath, "subsystems", nqn)
-	_, linkErr := os.Lstat(linkPath)
-	disconnected := allowDisconnected && os.IsNotExist(linkErr)
+	linkPath := filepath.Join(port.path, "subsystems", nqn)
+	present, err := kernelLinkPresent(linkPath, subsystemPath)
+	if err != nil {
+		return &ExportObservationError{Err: err}
+	}
+	disconnected := allowDisconnected && !present
 	if disconnected && len(namespaces) == 0 {
 		return nil // interrupted subsystem removal
 	}
@@ -341,7 +251,7 @@ func (k *KernelBackend) checkExport(ctx context.Context, nqn, blockPath, portalI
 	if disconnected {
 		return nil
 	}
-	if !kernelLinkMatches(linkPath, subsystemPath) {
+	if !present {
 		return fmt.Errorf("kernel subsystem %s is not linked to port %s", nqn, kernelPortID)
 	}
 	return nil
@@ -360,11 +270,13 @@ func (k *KernelBackend) ExportVolume(
 	if err := storageoptions.Validate(k.Name(), options); err != nil {
 		return "", err
 	}
-	if _, err := kernelAddressFamily(portalIP); err != nil {
+	port, err := targetPort(portalIP, portalPort)
+	if err != nil {
 		return "", err
 	}
-	if portalPort < 1 || portalPort > 65535 {
-		return "", fmt.Errorf("kernel NVMe-oF portal port %d is invalid", portalPort)
+	if k.id.VolumeName != "" && (k.id.VolumeName != volumeName || k.id.BackendVolumeID != blockPath ||
+		k.portalIP != portalIP || k.portalPort != portalPort) {
+		return "", fmt.Errorf("kernel export differs from the verified allocation for %s", nqn)
 	}
 	if strings.TrimSpace(blockPath) == "" {
 		return "", fmt.Errorf("kernel NVMe-oF block path is empty")
@@ -386,6 +298,12 @@ func (k *KernelBackend) ExportVolume(
 	} else if err != nil && !os.IsNotExist(err) {
 		return "", err
 	}
+	if err := port.ensure(ctx); err != nil {
+		return "", err
+	}
+	if err := k.checkPortLinks(ctx, port, nqn); err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(filepath.Join(subsystemPath, "allowed_hosts"), 0755); err != nil {
 		return "", fmt.Errorf("create kernel target subsystem %s: %w", nqn, err)
 	}
@@ -396,7 +314,7 @@ func (k *KernelBackend) ExportVolume(
 	if err := ensureKernelNamespace(subsystemPath, linkPath, blockPath); err != nil {
 		return "", err
 	}
-	if err := ensureKernelPort(portalIP, portalPort); err != nil {
+	if err := port.verify(); err != nil {
 		return "", err
 	}
 	if err := ensureKernelSubsystemLink(linkPath, subsystemPath); err != nil {
@@ -449,6 +367,13 @@ func (k *KernelBackend) ReconcileHostAccess(ctx context.Context, nqn, hostNQN st
 	// Configfs does not enumerate live controllers. Never grant on an old
 	// subsystem, even with an empty ACL. Disable and remove its namespace
 	// and retire the subsystem before exposing the verified mapping anew.
+	port, err := targetPort(k.portalIP, k.portalPort)
+	if err != nil {
+		return err
+	}
+	if err := k.checkPortLinks(ctx, port, nqn); err != nil {
+		return err
+	}
 	if err := k.UnexportVolume(ctx, nqn); err != nil {
 		return err
 	}
@@ -501,7 +426,7 @@ func (k *KernelBackend) UnexportVolume(ctx context.Context, nqn string) error {
 	}
 
 	// Remove link
-	if err := os.Remove(linkPath); err != nil && !os.IsNotExist(err) {
+	if err := unlinkKernelSubsystem(linkPath, subsysPath); err != nil {
 		return fmt.Errorf("failed to remove port symlink: %w", err)
 	}
 

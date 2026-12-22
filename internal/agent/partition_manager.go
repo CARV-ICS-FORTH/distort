@@ -38,6 +38,7 @@ const placementNotAuthorizedReason = "PlacementNotAuthorized"
 const partitionProvisioningCondition = "ProvisioningReady"
 
 const spdkTargetBackend = "spdk"
+const kernelTargetBackend = "kernel"
 
 const exportedHealthInterval = 15 * time.Second
 
@@ -214,9 +215,39 @@ func (p *PartitionManager) exportBackend(ctx context.Context, backend plugins.Ta
 		}
 	}
 	if kernelTarget {
-		return kernel.ForAllocation(backendVolumeIdentity(part.Status), ip, port, host), nil
+		target := kernel.ForAllocation(backendVolumeIdentity(part.Status), ip, port, host)
+		target.ListPortPeers = func(ctx context.Context) (map[string]string, error) {
+			return p.kernelPortPeers(ctx, ip, port)
+		}
+		return target, nil
 	}
 	return spdk.ForAllocation(backendVolumeIdentity(part.Status), ip, port, host), nil
+}
+
+// A kernel listener spans all disks on this node. Resolve sibling links
+// from a fresh inventory only when a port mutation needs them.
+func (p *PartitionManager) kernelPortPeers(ctx context.Context, ip string, port int) (map[string]string, error) {
+	var list storagev1alpha1.NVMePartitionList
+	if err := p.reader().List(ctx, &list); err != nil {
+		return nil, err
+	}
+	peers := make(map[string]string)
+	for i := range list.Items {
+		part := &list.Items[i]
+		s := part.Status
+		if part.Spec.NodeName != p.NodeName || part.Spec.TargetBackend != kernelTargetBackend ||
+			s.PortalIP != ip || s.PortalPort != port || s.NQN == "" ||
+			s.AllocationPhase != allocationPublishing || !recordedAllocation(part) ||
+			!controllerutil.ContainsFinalizer(part, partitionFinalizer) || !placementauth.IsAuthorized(part) ||
+			(allocation{part: part}).validateOwner() != nil {
+			continue
+		}
+		if _, exists := peers[s.NQN]; exists {
+			return nil, fmt.Errorf("ambiguous kernel target %s", s.NQN)
+		}
+		peers[s.NQN] = s.BackendVolumeID
+	}
+	return peers, nil
 }
 
 func (p *PartitionManager) reconcileAttachmentAccess(ctx context.Context, partition *storagev1alpha1.NVMePartition, backend plugins.TargetBackend) error {

@@ -30,6 +30,15 @@ adds an [offline inventory check](docs/content/recovery.md#offline-inventory-che
 The [recovery experiments](docs/content/local-testing.md#guarded-recovery-experiments)
 still need operator review and isolated lab runs.
 
+## Reliability and operations
+
+The [P1 and P2 remediation plan](docs/reports/p1-p2-remediation-plan.md)
+tracks twelve reliability and deployment packages and six operations
+packages. P1-01 covers [shared kernel ports](docs/content/using.md#kernel-listener-conflicts).
+The host regressions cover conflicts and verified sharing. Continuity of
+live I/O still needs the [guarded B13 checks](docs/content/local-testing.md#guarded-b13-checks).
+P1-02 addresses incomplete inventory publication.
+
 ## Technical Features Roadmap
 
 - [ ] **Telemetry, Observability, and Auditing:** Develop a telemetry daemon exporting real-time SPDK block metrics (IOPS, bandwidth, latency) to Prometheus, profile CPU polling utilization versus idle loops, and emit native Kubernetes Events during volume lifecycle transitions for cluster-wide diagnostics.

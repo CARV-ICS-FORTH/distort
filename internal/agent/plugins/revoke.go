@@ -99,7 +99,7 @@ func (k *KernelBackend) RevokeHost(ctx context.Context, r Revocation) error {
 	if host != "" && host != r.HostNQN {
 		return fmt.Errorf("unexpected kernel ACL for %s", r.NQN)
 	}
-	if err := os.Remove(link); err != nil && !os.IsNotExist(err) {
+	if err := unlinkKernelSubsystem(link, subsystem); err != nil {
 		return err
 	}
 	if host != "" {

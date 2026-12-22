@@ -117,7 +117,7 @@ func TestF36KernelHostAccessRequiresVerifiedDetach(t *testing.T) {
 	}
 }
 
-func TestKernelExportRepairsAndVerifiesCompleteConfigFSState(t *testing.T) {
+func TestKernelExportRepairsNamespaceAndRejectsPortDrift(t *testing.T) {
 	oldNVMetPath := nvmetPath
 	nvmetPath = t.TempDir()
 	t.Cleanup(func() { nvmetPath = oldNVMetPath })
@@ -148,13 +148,26 @@ func TestKernelExportRepairsAndVerifiesCompleteConfigFSState(t *testing.T) {
 	}
 	for _, corruption := range corruptions {
 		t.Run(corruption.name, func(t *testing.T) {
+			original, err := os.ReadFile(corruption.path)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := os.WriteFile(corruption.path, []byte(corruption.value), 0600); err != nil {
 				t.Fatal(err)
 			}
 			if err := backend.CheckExport(context.Background(), nqn, blockPath, "192.0.2.10", 4420, nil); err == nil {
 				t.Fatal("corrupted kernel export passed its health check")
 			}
-			if _, err := backend.ExportVolume(context.Background(), volumeName, blockPath, "192.0.2.10", 4420, nil); err != nil {
+			_, err = backend.ExportVolume(t.Context(), volumeName, blockPath, portTestIP, 4420, nil)
+			if filepath.Dir(corruption.path) == portPath {
+				if err == nil || !configValueMatches(corruption.path, corruption.value) {
+					t.Fatalf("changed or accepted a conflicting port: %v", err)
+				}
+				// Restore the fixture as an operator would while quiesced.
+				if err := os.WriteFile(corruption.path, original, 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else if err != nil {
 				t.Fatalf("repairing kernel export: %v", err)
 			}
 		})
@@ -193,8 +206,11 @@ func TestKernelExportRepairsAndVerifiesCompleteConfigFSState(t *testing.T) {
 	if err := backend.CheckExport(context.Background(), nqn, blockPath, "192.0.2.10", 4420, nil); err == nil {
 		t.Fatal("kernel export without listener address passed its health check")
 	}
-	if _, err := backend.ExportVolume(context.Background(), volumeName, blockPath, "192.0.2.10", 4420, nil); err != nil {
-		t.Fatalf("repairing missing kernel listener address: %v", err)
+	if _, err := backend.ExportVolume(t.Context(), volumeName, blockPath, portTestIP, 4420, nil); err == nil {
+		t.Fatal("adopted an incomplete listener")
+	}
+	if err := os.WriteFile(filepath.Join(portPath, "addr_traddr"), []byte(portTestIP), 0600); err != nil {
+		t.Fatal(err)
 	}
 
 	extraNamespace := filepath.Join(subsystemPath, "namespaces", "2")
@@ -233,6 +249,13 @@ func TestKernelExportRetriesAfterPartialLinkFailure(t *testing.T) {
 	t.Cleanup(func() { nvmetPath = oldNVMetPath })
 	volumeName := "kernel-partial"
 	nqn := volumeidentity.NQN(volumeName)
+	port, err := targetPort(portTestIP, 4420)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := port.ensure(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	linkPath := filepath.Join(nvmetPath, "ports", kernelPortID, "subsystems", nqn)
 	if err := os.MkdirAll(linkPath, 0755); err != nil {
 		t.Fatal(err)

@@ -10,7 +10,7 @@
 
 ## 1. Scope and sequencing
 
-The ten P0 priorities in audit section 11 map to work packages below. The plan also includes every P0 scenario in audit section 8. F25 remains a guarded hardware test. F26–F37 and F42 now have host coverage. Selection varies by test layer. See the [coverage and selection guide](../content/testing.md#p0-storage-safety-coverage). The additional safety work under B10, B12, B16, B18, B24 and B28 is limited to dependencies of these P0 fixes. The broader P1 backlog remains open.
+The ten P0 priorities in audit section 11 map to work packages below. The plan also includes every P0 scenario in audit section 8. F25 remains a guarded hardware test. F26–F37 and F42 now have host coverage. Selection varies by test layer. See the [coverage and selection guide](../content/testing.md#p0-storage-safety-coverage). The additional safety work under B10, B12, B16, B18, B24 and B28 is limited to dependencies of these P0 fixes. The [P1 and P2 plan](p1-p2-remediation-plan.md) tracks the remaining audit work.
 
 | Order | Work package | Audit findings | Required scenarios | Depends on | Suggested owner |
 |---|---|---|---|---|---|
@@ -42,7 +42,7 @@ The package sections below retain the original requirements and acceptance scena
 | P0-08 | `02749b6` | [F34 and F37](../content/local-testing.md#p0-08-backend-and-capacity-checks) cover independent manager clients, backend conflicts, lost writes, claim changes, legacy assignments and cleanup. | Repeat with overlapping manager processes, delayed provider setup, real driver transitions and verified teardown. |
 | P0-09 | `46547fa` | [F35](../content/local-testing.md#p0-09-staging-mount-checks) covers missing and replaced mounts, overlapping RPCs, cancellation and retries. A private Linux namespace exercised real writable and read-only binds on tmpfs. | Check kubelet propagation, host and Pod mount tables, the sentinel and remounts across a CSI restart on both backends. |
 | P0-10 | `9c99302` | [F36](../content/local-testing.md#p0-10-single-writer-takeover) exercises CSI and finalizer ordering with envtest, agent restart, configfs retirement and simulated SPDK controllers and queues. | Run guarded F25 and F36 separately. Prove I/O rejection, failed reconnect, preserved records and cleanup on each backend. |
-| P0-11 | First commit after `9c99302` | [F44 and F50](../content/local-testing.md#p0-11-recovery-checks) cover provider outages, simulated I/O, interrupted detach, frozen inventories and envtest UID replacement. | Review the runbook, interrupt each backend during real I/O and rehearse isolated restore and rollback. |
+| P0-11 | `1d8e038` | [F44 and F50](../content/local-testing.md#p0-11-recovery-checks) cover provider outages, simulated I/O, interrupted detach, frozen inventories and envtest UID replacement. | Review the runbook, interrupt each backend during real I/O and rehearse isolated restore and rollback. |
 
 The P0-04 release-container probe stopped with an illegal instruction before live RPC capture. Use a candidate image built from the reviewed checkout and verify CPU compatibility before running the lab suite. Host checks can proceed independently.
 

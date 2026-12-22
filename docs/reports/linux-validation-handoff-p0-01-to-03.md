@@ -1,10 +1,14 @@
 # Linux validation handoff for P0-01 through P0-11
 
-**22 December 2026.** The local `dev` branch contains P0-01 through P0-11. The recovery changes follow `9c99302`. See the [implementation and evidence table](p0-remediation-plan.md#implementation-and-evidence) for the commit sequence and remaining gates.
+**22 December 2026.** The local `dev` branch contains P0-01 through P0-11. The recovery commit is `1d8e038`. See the [implementation and evidence table](p0-remediation-plan.md#implementation-and-evidence) for the commit sequence and remaining gates.
 
 - **Next step** is operator review of the [F50 recovery runbook](../content/recovery.md) before live experiments. Rehearse both [P0-11 scenarios](p0-remediation-plan.md#p0-11-recovery-acceptance) after the earlier hardware checks.
 - **Host-only validation** starts at [section 2](#2-run-native-checks-on-amd64-linux). The focused race run and 19 selected controller specs passed without a cluster.
 - **Hardware sign-off** remains open for all eleven packages. Sections 3–5 require the guarded disposable lab. Use a clean candidate containing P0-11 and record the actual commit and image ID. Check the target CPU compatibility issue under P0-04 first.
+
+For work after P0, use the [P1 and P2 plan](p1-p2-remediation-plan.md)
+and the [B13 host and lab procedures](../content/local-testing.md#p1-01-kernel-port-ownership).
+The selections below cover P0.
 
 ## Local validation record
 

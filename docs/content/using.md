@@ -274,6 +274,34 @@ Explicit detach can still drain through the fencing finalizer.
 failover is available. Fence consumers independently. Before restarting
 from restored metadata, follow the [recovery runbook](/recovery/).
 
+### Kernel listener conflicts
+
+On development builds with P1-01, reserve configfs port ID `1` for DISTORT
+on each kernel provider. Use one stable RDMA address and service port
+`4420` across its disks. Stop older agents before upgrading. An older
+agent can still disconnect every linked subsystem during reconfiguration.
+
+The agent configures a port only when it creates it. An existing listener
+must already match the address family, transport, service port and address.
+A compatible empty listener can be reused. Before adding or repairing
+a link, the agent checks other linked subsystems against the node's
+recorded partition identities and device paths. An unknown link, changed
+address or incomplete listener can block new exports and grants.
+
+On a conflict, keep the existing listener intact. Review
+`status.conditions`, agent logs and the read-only inventory under
+`/sys/kernel/config/nvmet/ports/1`. Compare each link, namespace 1 device
+path and host ACL with the recorded owner. Restore API visibility if the
+peer lookup failed. Retry with the original endpoint. A missing link to
+a verified subsystem can then recover automatically.
+
+An interrupted port creation may leave only some attributes configured.
+Before any manual correction, quiesce all affected volumes, fence every
+consumer and have the storage owner verify the entire port inventory.
+Never disconnect siblings, delete an unknown link or force-remove a
+finalizer to clear an error. Keep ambiguous state isolated and follow
+the [recovery runbook](/recovery/).
+
 ### Verifying CSI node mounts
 
 P0-09 requires Linux support for `openat2`, mount IDs from `statx`,

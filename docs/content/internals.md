@@ -986,10 +986,16 @@ The kernel backend performs equivalent target configuration through Linux config
 Instead of an SPDK lvol, the normal pairing uses an on-disk partition created
 through `parted`. The backend loads kernel modules and reconciles the exact
 subsystem, namespace device path, enabled state, RDMA listener address family,
-address and service port, port link, and host policy. It repairs partial state
-on retry, periodically verifies exported partitions, restores missing links
-even when the host ACL is already exact, and revokes ACLs before unexporting.
-Kernel listeners use `ipv4` or `ipv6` according to the selected portal address.
+address and service port, port link, and host policy. Kernel listeners use
+`ipv4` or `ipv6` according to the selected portal address.
+
+Only the agent that creates configfs port 1 writes its listener attributes.
+An existing port must already match. Before a link change the agent checks
+the destination and verifies sibling NQNs and namespace paths against a
+fresh partition list for the provider. Healthy checks and explicit detach
+do not need a peer list. Recovery may restore a missing verified link.
+A conflicting listener requires [operator review](/using/#kernel-listener-conflicts).
+Teardown checks the specific link destination before removing it.
 
 Both backends implement the same Go interfaces, but their persistence, device ownership, cleanup behavior, and failure modes differ.
 
@@ -1138,7 +1144,8 @@ The current code has several areas that should be understood as engineering work
 
 - Exported partitions are checked periodically. SPDK validation verifies the
   exact namespace backing bdev and RDMA listener; kernel validation verifies and
-  repairs its exact configfs namespace, listener, and port link.
+  repairs the namespace and missing port link on a verified listener.
+  Conflicting listener attributes block automatic repair.
 - The managed `nvmf_tgt` process is observed and restarted during export
   reconciliation rather than by a separate long-running process supervisor.
 - CSI `CreateVolume` uses context-bounded polling rather than a watch.

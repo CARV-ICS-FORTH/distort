@@ -12,8 +12,8 @@ edit code -> build image -> load image into the VMs -> Helm upgrade -> test
 
 There is no need to uninstall the Helm release or rebuild the VMs for each change.
 
-For a host-only checkout, start with the [P0 test selection](/testing/#p0-storage-safety-coverage).
-It uses local processes and fixtures. Skip all VM, deployment, reset and
+For a host-only checkout, use the [P0 test selection](/testing/#p0-storage-safety-coverage)
+and [P1-01 checks](#p1-01-kernel-port-ownership). Both use local processes and fixtures. Skip all VM, deployment, reset and
 hardware steps until the disposable lab is available.
 
 ## What the lab provides
@@ -711,6 +711,50 @@ for each row and backend. Keep the lab isolated from real storage.
    rollback while stopped. For the consistent case verify original data,
    exclusive access and capacity after controlled return. Preserve both
    inventories, reports, decisions, checksums and unresolved items.
+
+## P1-01 kernel port ownership
+
+Run the B13 checks from the repository root on Linux. They use temporary
+configfs trees and a fake API client. No cluster or real device is required.
+
+```bash
+go test -count=1 -race -v -run '^(TestB13|TestKernelExport|TestF32Kernel|TestF36Kernel|TestExportObservation)' ./internal/agent/...
+go test -count=50 -race -run '^TestB13' ./internal/agent/...
+```
+
+Check both packages for selected passes. Require the peer lookup to reject
+a replacement UID. Competing IPv4 and IPv6 creators must leave one complete
+listener. Conflicting requests must leave sibling links, host grants and
+namespace paths unchanged. Retrying after a partial setup must preserve
+the incomplete listener for review. A verified missing link must recover
+on a compatible port. Include the older F32 and F36 cases to catch detach
+and takeover regressions.
+
+### Guarded B13 checks
+
+**Pending, disposable Vagrant/K3s lab only.** Use synthetic data, a matching
+candidate and successful smoke checks. Keep port 1 isolated from real
+workloads. These are manual cases. A Go test filter cannot run them.
+
+1. Establish two kernel exports on the same provider. Repeat across physical
+   controller identities when the fixture provides two disposable disks.
+   Mount remotely and sync numbered records on each. From an independent
+   observer record checksums, timestamps, NVMe sessions and all four port
+   attributes, links, host ACLs, namespace mappings and attachment IDs.
+2. With the sibling still writing, exercise a conflicting export request
+   using a controlled lab fixture. Confirm the conflict reaches the kernel
+   backend. A request rejected earlier by CSI provides no port evidence.
+   Observe continuously for link removals, failed writes or reconnects.
+   Preserve the original live endpoint throughout the test.
+3. Restart the agent, retry the conflicting request and check the same
+   evidence again. Exercise a missing link on a quiesced volume and then
+   detach and remove only that volume. The sibling must stay connected.
+   Remount the sibling and verify every acknowledged record.
+4. Use a separate clean fixture with a test-owned unrelated subsystem,
+   then an incomplete listener. Require refusal without any changes to
+   the fixture. Record logs and conditions. Stop on any ambiguous identity
+   or unexpected mutation, preserve evidence and reset only the disposable
+   lab. Follow the [port conflict guidance](/using/#kernel-listener-conflicts).
 
 ## Manual end-to-end test
 

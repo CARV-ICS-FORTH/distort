@@ -73,6 +73,13 @@ gate open.
 | [P0-10 · F36](/local-testing/#p0-10-single-writer-takeover) | Two-client takeover barrier, restart, stale success, simulated SPDK session and kernel subsystem checks | Ordered F25 and F36 traces, rejected I/O and reconnect, verified data and final teardown |
 | [P0-11 · F44, F50](/local-testing/#p0-11-recovery-checks) | Simulated provider outages, synced records, interrupted detach, offline inventory checks and envtest replacement | Operator review, real fault injection on both backends, isolated metadata restore, data verification and rollback |
 
+## P1 reliability coverage
+
+[P1-01 kernel port ownership](/local-testing/#p1-01-kernel-port-ownership)
+uses the `TestB13` host tests for listener conflicts, concurrent creation,
+unknown owners and sibling preservation. The separate [guarded B13
+checks](/local-testing/#guarded-b13-checks) require live session and I/O evidence.
+
 ## Reproducing a known finding
 
 Use the test's actual selector. The host cases above run in the normal

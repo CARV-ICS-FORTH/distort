@@ -151,6 +151,10 @@ disables the namespace and retires the old subsystem. Both verify the
 replacement mapping and host before reporting readiness. Live writer exclusion
 still needs [F25 and F36 hardware evidence](/review-findings/#open-hardware-validation).
 
+Kernel exports on different devices share a node-wide listener. P1-01
+requires [a compatible port and verified sibling mappings](/using/#kernel-listener-conflicts)
+before adding an export. It leaves existing listener settings unchanged.
+
 ## Current capability boundary
 
 DISTORT is under active development. The implemented path includes claimed-device authorization, namespace-safe volume identity, durable single-writer attachment ownership, transactional SPDK startup, exact SPDK and kernel target checks, ext4/XFS detection and formatting, fail-safe CSI request/path validation, and readiness-aware RDMA and NVMe inventory placement. Important remaining production work includes live validation of reservations during leadership handoff, CSI conformance, and final hardware recovery and fencing evidence.

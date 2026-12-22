@@ -64,6 +64,9 @@ tracks storage safety changes since release 0.5.0. The
 [Linux validation handoff](docs/reports/linux-validation-handoff-p0-01-to-03.md)
 separates checks you can run without a cluster from the outstanding hardware tests.
 
+The [P1 and P2 remediation plan](docs/reports/p1-p2-remediation-plan.md)
+maps the remaining audit findings to local tests, lab checks and release evidence.
+
 The published documentation is available at
 [distort-csi.dev](https://distort-csi.dev/).
 

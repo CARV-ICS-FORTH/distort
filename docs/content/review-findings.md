@@ -70,6 +70,15 @@ before evaluating this code.
 | P0-10 · F25 and F36 | Prove that the previous writer loses I/O before the replacement gains access on both backends. |
 | P0-11 · F44 and F50 | Rehearse the [recovery runbook](/recovery/) and verify acknowledged writes through provider failure and metadata restoration. |
 
+## Reliability work after P0
+
+The repository's `docs/reports/p1-p2-remediation-plan.md` tracks remaining
+reliability and operations work. P1-01 prevents an export request from
+rewriting a shared kernel listener. The [local tests](/testing/#p1-reliability-coverage)
+cover refusal and recovery. [Live sibling continuity](/local-testing/#guarded-b13-checks)
+remains open. Review [kernel listener conflicts](/using/#kernel-listener-conflicts)
+before upgrading.
+
 ## Open hardware validation
 
 ### F25 and F36 two-node takeover verification
